@@ -46,6 +46,7 @@ struct CpPeer {
 };
 static CpPeer cp;
 extern "C" volatile uint32_t native_adreno_snapshot[4];
+extern "C" volatile uint32_t native_adreno_wptr_diag[10];
 static uint64_t clock_us=0;
 static int cwrite(void *c,uint32_t reg,uint32_t v)
 {CHECK(c==&cp && reg<cp.regs.size());if(reg==cp.refuse_write)return 1;cp.regs[reg]=v;cp.writes.push_back(reg);return 0;}
@@ -263,10 +264,13 @@ int main()
         CHECK(p.ring.stallState(words)==kIOReturnNotReadable && words[0]==0x0210 && !p.ring.poisoned());
         CHECK(p.ring.drainBus(ack)==kIOReturnNotPermitted && !p.ring.poisoned());
         CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnSuccess);
-        const uint32_t refused=native_adreno_snapshot[1],drains=native_adreno_snapshot[3];
+        const uint32_t refused=native_adreno_snapshot[1],drains=native_adreno_snapshot[3],kicks=native_adreno_wptr_diag[0],landed=native_adreno_wptr_diag[1];
         for(unsigned n=0;n<4;++n)CHECK(p.submit.wait(fence,&ringclock,120000)==kIOReturnTimeout);   /* 480 ms: stage 1, snapshot, stage 3 */
         CHECK(native_adreno_snapshot[1]>refused && native_adreno_snapshot[2]==0x0210 && native_adreno_snapshot[3]==drains+1);
         CHECK(!p.ring.poisoned() && !p.submit.poisoned());
+        /* G7f-1d: one early re-kick at 4 ms, after reading WPTR: the peer holds the driver's value (the write landed). */
+        CHECK(native_adreno_wptr_diag[0]==kicks+1 && native_adreno_wptr_diag[1]==landed+1 && native_adreno_wptr_diag[5]==native_adreno_wptr_diag[6]);
+        CHECK(native_adreno_wptr_diag[9]>=1);   /* stage 1 still ran at 50 ms */
         fencemem[1]=fence;
         CHECK(p.submit.wait(fence,&ringclock,1000)==kIOReturnSuccess && p.submit.outstanding()==0);
         /* With the registers readable the snapshot is taken. */

@@ -218,6 +218,9 @@ static void noteLive(uint32_t slot,size_t live) {
     volatile uint32_t *stats=clientStats(slot);
     stats[0]=(uint32_t)live;if(live>stats[1])stats[1]=(uint32_t)live;
 }
+/* G7f-1d: BO allocations, all clients: [0] made, [1] failed, [2] the last failure's status, [3] its size in KiB, [4] the pool full (system
+ * memory used instead), [5] system allocations that failed, [6] MiB allocated in all (made only). */
+extern "C" {volatile uint32_t native_adreno_bo_alloc[7];}
 IOReturn NativeAdrenoUserClient::allocBo(const NativeAdrenoAbiBoAlloc *request,
     NativeAdrenoAbiBoAllocReply *reply)
 {
@@ -226,6 +229,11 @@ IOReturn NativeAdrenoUserClient::allocBo(const NativeAdrenoAbiBoAlloc *request,
     if(status && request) {
         volatile uint32_t *stats=clientStats(stats_slot_);
         stats[2]=stats[2]+1;stats[3]=(uint32_t)status;stats[4]=(uint32_t)request->bytes;
+        native_adreno_bo_alloc[1]=native_adreno_bo_alloc[1]+1;native_adreno_bo_alloc[2]=(uint32_t)status;
+        native_adreno_bo_alloc[3]=(uint32_t)(request->bytes>>10);
+    } else if(request) {
+        native_adreno_bo_alloc[0]=native_adreno_bo_alloc[0]+1;
+        native_adreno_bo_alloc[6]=native_adreno_bo_alloc[6]+(uint32_t)((request->bytes+(1u<<20)-1)>>20);
     }
     if(entry_count_)noteLive(stats_slot_,liveObjects());
     return status;
@@ -248,12 +256,14 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
     /* The pool first: one span per BO and no attribute change; the system when it has no room. */
     IOReturn status=entry->memory.allocatePooled((size_t)request->bytes,output_bits_,(size_t)request->bytes,write_combined);
     if(status==kIOReturnNoSpace) {
+        native_adreno_bo_alloc[4]=native_adreno_bo_alloc[4]+1;
         if(request->contiguous) {
             /* Only a caller that needs one physical run gets the kernel's contiguous allocation (XNU scans physical memory for it). */
             status=entry->memory.allocate((size_t)request->bytes,output_bits_,true,(size_t)request->bytes);
             if(!status && write_combined)status=entry->memory.makeWriteCombined();
         }
         else status=entry->memory.allocateSystem((size_t)request->bytes,output_bits_,(size_t)request->bytes,write_combined);
+        if(status)native_adreno_bo_alloc[5]=native_adreno_bo_alloc[5]+1;
     }
     if(status) {
         /* A failed allocation can leave quarantine behind; never reuse it. */

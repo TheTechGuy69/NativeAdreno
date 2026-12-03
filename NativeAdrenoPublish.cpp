@@ -177,6 +177,7 @@ extern "C" void native_adreno_set_restart(NativeAdrenoRestart restart,void *cook
 }
 /* msm's hangcheck timer: every DRM_MSM_HANGCHECK_DEFAULT_PERIOD (500 ms, msm_gpu.h) the ring is checked for progress; a hang restarts the
  * GPU through the board's hook and replays the other submissions (recover_worker). Without a hook a hang is only counted. */
+static void nativeAdrenoReapUnlock();
 static void nativeAdrenoHangcheck(void *,wait_result_t)
 {
     for(;;) {
@@ -204,7 +205,7 @@ static void nativeAdrenoHangcheck(void *,wait_result_t)
                 if(!status)g.status.noteSuspend();
             }
         }
-        IOLockUnlock(g.lock);
+        nativeAdrenoReapUnlock();   /* G7f-1d: failed teardowns tried again; releases g.lock */
     }
 }
 
@@ -247,6 +248,7 @@ public:
     friend IOReturn runCore(AGXDeviceUserClient *,uint32_t,const void *,size_t,void *,size_t);
     friend void nativeAdrenoMailboxPoller(void *,wait_result_t);
     IOReturn clientClose() APPLE_KEXT_OVERRIDE;
+    IOReturn teardown(uint32_t timeout_us,uint32_t *step);   /* G7f-1d: with g.lock held; 0 when the connection is gone */
     void free() APPLE_KEXT_OVERRIDE;
     IOReturn clientMemoryForType(UInt32 type,IOOptionBits *options,IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
     IOReturn externalMethod(uint32_t selector,IOExternalMethodArguments *arguments,
@@ -391,36 +393,85 @@ bool AGXDeviceUserClient::growViews(uint32_t token)
     views_=made;view_capacity_=size;
     return true;
 }
+/* G7f-1d: a failed teardown is kept here (retained) and tried again by the hangcheck thread every 500 ms, nothing forced (decision 2).
+ * native_adreno_teardown: [0] failed teardowns, [1] the last failure's status, [2] its step (1 objects/jobs, 2 the address space back,
+ * 3 the address space freed), [3] connections the retries finished, [4] connections pending now, [5] retries, [6] the oldest pending (s),
+ * [7] the longest any connection was pending (s). */
+extern "C" {volatile uint32_t native_adreno_teardown[8];}
+static constexpr unsigned PendingMax=16;
+static AGXDeviceUserClient *gPending[PendingMax];
+static uint64_t gPendingSince[PendingMax];
+IOReturn AGXDeviceUserClient::teardown(uint32_t timeout_us,uint32_t *step)
+{
+    *step=0;
+    if(!live_)return kIOReturnSuccess;
+    const uint64_t peak=core_->windowPeak();
+    *step=1;IOReturn status=core_->releaseAll(&g.clock,timeout_us);
+    if(!status && space_) {*step=2;status=g.submit->forgetVm(space_->vm(),&g.clock,timeout_us);}
+    /* The address space goes once the GPU no longer runs it: idle, and the kernel table back in the bank if it was installed. */
+    if(!status && space_) {*step=3;status=g.context->destroyVm(space_);if(!status)space_=nullptr;}
+    /* A failed teardown leaves the objects (and the address space) live: nothing is forced or reused. */
+    if(status)return status;
+    live_=false;
+    if(kernel_)g.kernel_client=false;
+    if(row_<4)g.rows[row_]=false;
+    row_=4;
+    ++g.closed;native_adreno_metal_diag.closes=native_adreno_metal_diag.closes+1;
+    if(NativeAdrenoClientRecord *record=clientRecord(name_)) {
+        record->closes=record->closes+1;record->slot=0xff;
+        if(peak>>20>record->peak_mib)record->peak_mib=uint32_t(peak>>20);
+    }
+    return kIOReturnSuccess;
+}
 IOReturn AGXDeviceUserClient::clientClose()
 {
     dropViews(0);
     IOLockLock(g.lock);
-    IOReturn status=kIOReturnSuccess;
     AGXDeviceUserClient *mailbox=nullptr;
     if(gMailboxOwner==this) {mailbox=gMailboxOwner;gMailboxOwner=nullptr;}
-    if(live_) {
-        const uint64_t peak=core_->windowPeak();
-        status=core_->releaseAll(&g.clock,2000000);
-        /* The address space goes once the GPU no longer runs it: idle, and the kernel table back in the bank if it was installed. */
-        if(!status && space_)status=g.submit->forgetVm(space_->vm(),&g.clock,2000000);
-        if(!status && space_) {status=g.context->destroyVm(space_);if(!status)space_=nullptr;}
-        /* A failed teardown leaves the objects (and the address space) live: nothing is forced or reused. */
-        if(!status) {
-            live_=false;
-            if(kernel_)g.kernel_client=false;
-            if(row_<4)g.rows[row_]=false;
-            row_=4;
-            ++g.closed;native_adreno_metal_diag.closes=native_adreno_metal_diag.closes+1;
-            if(NativeAdrenoClientRecord *record=clientRecord(name_)) {
-                record->closes=record->closes+1;record->slot=0xff;
-                if(peak>>20>record->peak_mib)record->peak_mib=uint32_t(peak>>20);
-            }
+    uint32_t step=0;
+    const IOReturn status=teardown(2000000,&step);
+    if(status) {
+        native_adreno_teardown[0]=native_adreno_teardown[0]+1;native_adreno_teardown[1]=uint32_t(status);native_adreno_teardown[2]=step;
+        bool queued=false;
+        for(unsigned i=0;i<PendingMax && !queued;++i)if(gPending[i]==this)queued=true;
+        for(unsigned i=0;i<PendingMax && !queued;++i)if(!gPending[i]) {
+            retain();gPending[i]=this;gPendingSince[i]=g.clock.now_us?g.clock.now_us(g.clock.cookie):0;queued=true;
+            native_adreno_teardown[4]=native_adreno_teardown[4]+1;
         }
     }
     IOLockUnlock(g.lock);
     if(mailbox)mailbox->release();
     if(!status)terminate();
     return status;
+}
+/* G7f-1d: the hangcheck thread's retry of failed teardowns, with g.lock held; finished connections are returned for terminate/release outside it. */
+static unsigned nativeAdrenoReap(AGXDeviceUserClient **done)
+{
+    unsigned n=0;
+    const uint64_t now=g.clock.now_us?g.clock.now_us(g.clock.cookie):0;
+    uint32_t oldest=0;
+    for(unsigned i=0;i<PendingMax;++i) {
+        if(!gPending[i])continue;
+        uint32_t step=0;
+        native_adreno_teardown[5]=native_adreno_teardown[5]+1;
+        const IOReturn status=gPending[i]->teardown(1000,&step);
+        const uint32_t age=now>gPendingSince[i]?uint32_t((now-gPendingSince[i])/1000000):0;
+        if(age>native_adreno_teardown[7])native_adreno_teardown[7]=age;
+        if(status) {native_adreno_teardown[1]=uint32_t(status);native_adreno_teardown[2]=step;if(age>oldest)oldest=age;continue;}
+        done[n++]=gPending[i];gPending[i]=nullptr;
+        native_adreno_teardown[3]=native_adreno_teardown[3]+1;
+        if(native_adreno_teardown[4])native_adreno_teardown[4]=native_adreno_teardown[4]-1;
+    }
+    native_adreno_teardown[6]=oldest;
+    return n;
+}
+static void nativeAdrenoReapUnlock()
+{
+    AGXDeviceUserClient *done[PendingMax];
+    const unsigned reaped=nativeAdrenoReap(done);
+    IOLockUnlock(g.lock);
+    for(unsigned i=0;i<reaped;++i) {done[i]->terminate();done[i]->release();}
 }
 void AGXDeviceUserClient::free()
 {

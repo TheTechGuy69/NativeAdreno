@@ -148,6 +148,10 @@ public:
     /* Writes CP_RB_WPTR again with the value already published: for a CP that went idle with work in the ring (a lost write pointer
      * notification); harmless when the CP already saw it. */
     IOReturn kick();
+    /* G7f-1d: the write pointer evidence before a re-kick, diagnostics only (a refused read never poisons): out[0] CP_RB_WPTR as the GPU holds it,
+     * out[1] the value the driver last wrote, out[2] the AHB fence status (0xffffffff: not readable), out[3] CP_IB1_REM_SIZE (0xdeafbead: the
+     * CP's clock is off). kIOReturnNotReadable when WPTR itself cannot be read. */
+    IOReturn wptrEvidence(uint32_t out[4]);
     /* a6xx_bus_clear_pending_transactions without the GX side: GBIF client requests halted, then all AXI requests, each until its
      * acknowledge or a bounded spin, then the halt cleared. ack[0] and ack[1] are the acknowledge words (bit 0 client, bit 1 arbiter). */
     IOReturn drainBus(uint32_t *ack);

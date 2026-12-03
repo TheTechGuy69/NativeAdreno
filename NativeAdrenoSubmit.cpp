@@ -48,6 +48,11 @@ static void peekFetch(const NativeAdrenoVm *vm,uint64_t fetch,volatile uint32_t 
     for(unsigned i=0;i<16;++i)slot[1+i]=words[i];
 }
 static uint32_t stall_fence,stall_timeouts,stall_stage;   /* stage: 0 none yet, 1 write pointer given again, 2 translations dropped, 3 bus drained */
+static bool stall_kicked;   /* G7f-1d: the early re-kick (write pointer only) ran for this fence */
+/* G7f-1d: the early re-kick and its evidence. [0] early kicks, [1] WPTR held the driver's value (the write landed), [2] it held another value
+ * (the write was lost), [3] WPTR not readable, [4] stalls that ended before stage 1, [5] the last WPTR read, [6] the driver's value then,
+ * [7] the AHB fence status then, [8] early kicks that found the CP clock off (0xdeafbead), [9] stage-1 recoveries after an early kick. */
+extern "C" {volatile uint32_t native_adreno_wptr_diag[10];}
 static uint64_t stall_began_us,stall_last_us;   /* the fence's first and latest timed-out wait */
 /* How long fences stayed pending from their first timed-out wait to their last: [i] under 1 << i ms for i < 7, [7] 64 ms or more. */
 extern "C" {volatile uint32_t native_adreno_fence_pending[8];}
@@ -350,7 +355,8 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
             native_adreno_unstick[8+stall_stage]=native_adreno_unstick[8+stall_stage]+1;
             if(stall_timeouts>native_adreno_unstick[12])native_adreno_unstick[12]=stall_timeouts;
         }
-        stall_fence=next;stall_timeouts=0;stall_stage=0;
+        if(stall_kicked && !stall_stage && stall_timeouts)native_adreno_wptr_diag[4]=native_adreno_wptr_diag[4]+1;
+        stall_fence=next;stall_timeouts=0;stall_stage=0;stall_kicked=false;
     }
     stall_last_us=now;
     const uint64_t pending=now-stall_began_us;
@@ -362,7 +368,23 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
      * 5 ms against 1 ms waits, so most "stalls" are ordinary jobs still running; the write pointer is never dropped (fenced writes saw no
      * drop) and invalidating at map time changed nothing. i553: the handler ran on 6712 of 6911 jobs. It now waits for 50 ms without
      * progress, measured in time (a timed-out wait is one poll, 100 us or less), and so does the snapshot below. */
+    /* G7f-1d: after NativeAdrenoEarlyKickUs without progress the write pointer alone is given again (one register write; the same value
+     * changes nothing when the CP is busy), after reading what WPTR holds: the driver's value means the write landed and the CP did not act. */
+    if(now && !stall_stage && !stall_kicked && pending>=NativeAdrenoEarlyKickUs) {
+        uint32_t e[4]={};
+        stall_kicked=true;
+        native_adreno_wptr_diag[0]=native_adreno_wptr_diag[0]+1;
+        if(ring_->wptrEvidence(e)) native_adreno_wptr_diag[3]=native_adreno_wptr_diag[3]+1;
+        else {
+            if(e[0]==e[1])native_adreno_wptr_diag[1]=native_adreno_wptr_diag[1]+1;
+            else native_adreno_wptr_diag[2]=native_adreno_wptr_diag[2]+1;
+            if(e[3]==0xdeafbeadu)native_adreno_wptr_diag[8]=native_adreno_wptr_diag[8]+1;
+            native_adreno_wptr_diag[5]=e[0];native_adreno_wptr_diag[6]=e[1];native_adreno_wptr_diag[7]=e[2];
+        }
+        (void)ring_->kick();
+    }
     if(now && stage_due(stall_stage,0,pending,50000)) {
+        if(stall_kicked)native_adreno_wptr_diag[9]=native_adreno_wptr_diag[9]+1;
         native_adreno_unstick[0]=native_adreno_unstick[0]+1;native_adreno_unstick[1]=stall_fence;stall_stage=1;
         (void)vm_->invalidateTlb();(void)ring_->kick();
     }

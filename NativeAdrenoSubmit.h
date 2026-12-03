@@ -44,6 +44,7 @@ struct NativeAdrenoSubmitStats {
  * A failed ring commit that poisons the ring keeps every reference and the
  * submit object unusable; only an independent reset may reclaim them. */
 static constexpr uint32_t NativeAdrenoHangChecks=4;
+static constexpr uint64_t NativeAdrenoEarlyKickUs=4000;   /* G7f-1d decision 3: the write pointer alone given again after 4 ms */
 class NativeAdrenoSubmit final {
     struct Job {
         uint32_t fence=0;

@@ -147,6 +147,16 @@ IOReturn NativeAdrenoRing::stallState(uint32_t *out)
         if(io_.read32(io_.cookie,regs[i],&out[i])) {out[0]=regs[i];return kIOReturnNotReadable;}
     return kIOReturnSuccess;
 }
+IOReturn NativeAdrenoRing::wptrEvidence(uint32_t out[4])
+{
+    if(!out)return kIOReturnBadArgument;
+    out[0]=0;out[1]=next_;out[2]=0xffffffffu;out[3]=0;
+    if(!attached_ || poisoned_)return kIOReturnNotReady;
+    if(io_.read32(io_.cookie,RingWptr,&out[0]))return kIOReturnNotReadable;
+    if(io_.fence_status && io_.fence_status(io_.fence_cookie,0,&out[2]))out[2]=0xffffffffu;
+    if(io_.read32(io_.cookie,0x092a,&out[3]))out[3]=0;
+    return kIOReturnSuccess;
+}
 IOReturn NativeAdrenoRing::kick()
 {
     if(!attached_ || poisoned_)return kIOReturnNotReady;
