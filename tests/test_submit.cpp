@@ -41,14 +41,16 @@ struct CpPeer {
     std::vector<uint32_t> regs;
     std::vector<uint32_t> writes;
     unsigned publish=0,acquire=0,barriers=0,fail_publish=0,fail_acquire=0,fail_barrier=0;
+    uint32_t refuse_read=0,refuse_write=0;   /* a register the board's guard refuses (0: none), as amethyst's read and write lists do */
     CpPeer():regs(0x10000,0){}
 };
 static CpPeer cp;
+extern "C" volatile uint32_t native_adreno_snapshot[4];
 static uint64_t clock_us=0;
 static int cwrite(void *c,uint32_t reg,uint32_t v)
-{CHECK(c==&cp && reg<cp.regs.size());cp.regs[reg]=v;cp.writes.push_back(reg);return 0;}
+{CHECK(c==&cp && reg<cp.regs.size());if(reg==cp.refuse_write)return 1;cp.regs[reg]=v;cp.writes.push_back(reg);return 0;}
 static int cread(void *c,uint32_t reg,uint32_t *v)
-{CHECK(c==&cp && v && reg<cp.regs.size());*v=cp.regs[reg];return 0;}
+{CHECK(c==&cp && v && reg<cp.regs.size());if(reg==cp.refuse_read)return 1;*v=cp.regs[reg];return 0;}
 static int cbarrier(void *c){CHECK(c==&cp);++cp.barriers;return cp.barriers==cp.fail_barrier;}
 static int cpublish(void *c,const volatile uint32_t *w,size_t bytes)
 {CHECK(c==&cp && w && (bytes==32768 || bytes==4096));++cp.publish;return cp.publish==cp.fail_publish;}
@@ -251,6 +253,26 @@ int main()
         CHECK(submit.detach()==kIOReturnNotReady);
         CHECK(submit.submit(nullptr,1,0,nullptr)==kIOReturnBadArgument);
     }
+    /* G7f-1c-a: the stall snapshot and the bus drain on a board that refuses them (amethyst's guard lists) leave the ring and the submit
+     * object alive: the job completes later and is retired as usual. G7f-1/G7f-1b: the refused snapshot read poisoned the ring. */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};
+        uint32_t fence=0,words[NativeAdrenoRingStallWords]={},ack[2]={};
+        cp.refuse_read=0x0210;cp.refuse_write=0x3c45;
+        CHECK(p.ring.stallState(words)==kIOReturnNotReadable && words[0]==0x0210 && !p.ring.poisoned());
+        CHECK(p.ring.drainBus(ack)==kIOReturnNotPermitted && !p.ring.poisoned());
+        CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnSuccess);
+        const uint32_t refused=native_adreno_snapshot[1],drains=native_adreno_snapshot[3];
+        for(unsigned n=0;n<4;++n)CHECK(p.submit.wait(fence,&ringclock,120000)==kIOReturnTimeout);   /* 480 ms: stage 1, snapshot, stage 3 */
+        CHECK(native_adreno_snapshot[1]>refused && native_adreno_snapshot[2]==0x0210 && native_adreno_snapshot[3]==drains+1);
+        CHECK(!p.ring.poisoned() && !p.submit.poisoned());
+        fencemem[1]=fence;
+        CHECK(p.submit.wait(fence,&ringclock,1000)==kIOReturnSuccess && p.submit.outstanding()==0);
+        /* With the registers readable the snapshot is taken. */
+        cp.refuse_read=0;cp.refuse_write=0;
+        CHECK(p.ring.stallState(words)==kIOReturnSuccess);
+    }
     /* msm hangcheck: no fence progress with work pending is a hang once the CP state stops moving or after three progress retries; recovery
      * marks the guilty job's VM, moves the fence past it, restarts the ring and replays the later jobs with their own fences. */
     {
@@ -264,7 +286,11 @@ int main()
             CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && !hung);
         }
         cp.regs[0x0928]=0x9000;
-        CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && hung);   /* three retries spent */
+        /* Three retries spent: the CP state no longer counts as progress; a hang after NativeAdrenoHangChecks (4) checks in a row, 2 s. */
+        for(uint32_t still=1;still<NativeAdrenoHangChecks;++still) {
+            CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && !hung && p.submit.hangStill()==still);
+        }
+        CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && hung && p.submit.hangStill()==0);
         CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && !hung);   /* progress retries start again: one retry for the changed state */
         static uint32_t restarted;restarted=~0u;
         auto restart=[](void *,NativeAdrenoRing *ring,uint32_t completed)->IOReturn {restarted=completed;return ring->restart(completed);};

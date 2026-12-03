@@ -43,6 +43,7 @@ struct NativeAdrenoSubmitStats {
  * unmapped handle, table pool or a range that includes unreadable bytes.
  * A failed ring commit that poisons the ring keeps every reference and the
  * submit object unusable; only an independent reset may reclaim them. */
+static constexpr uint32_t NativeAdrenoHangChecks=4;
 class NativeAdrenoSubmit final {
     struct Job {
         uint32_t fence=0;
@@ -65,6 +66,7 @@ class NativeAdrenoSubmit final {
     } jobs_;
     /* msm hangcheck state: the fence seen at the last check, the progress retries spent on it and the CP state then (a6xx_progress). */
     uint32_t hang_fence_=0,progress_retries_=0,last_cp_[6]{};
+    uint32_t still_checks_=0;   /* checks in a row with the fence unchanged, work pending and the CP state not moving */
     bool madeProgress();
     NativeAdrenoVm *vm_=nullptr;   /* the default VM: the kernel's table, installed at bring-up */
     /* Page table switching between processes: mode 0 none (one table for everything), 1 the CPU writes TTBR0 while the GPU is idle,
@@ -128,8 +130,10 @@ public:
     IOReturn observeFence(uint32_t fence,const NativeAdrenoRingClock *,uint32_t timeout_us);
     /* msm's hangcheck_handler, for the caller to run every DRM_MSM_HANGCHECK_DEFAULT_PERIOD (500 ms): *hung when the ring fence did not move
      * since the last check while work is pending and the CP made no progress either (a6xx_progress: IB1/IB2 base and remaining words, at
-     * most DRM_MSM_HANGCHECK_PROGRESS_RETRIES (3) checks in a row on one fence). */
+     * most DRM_MSM_HANGCHECK_PROGRESS_RETRIES (3) checks in a row on one fence). A hang needs NativeAdrenoHangChecks checks in a row with the
+     * fence unchanged, work pending and the CP state not moving (2 s at 500 ms; G7f-1c decision 3). */
     IOReturn hangCheck(bool *hung);
+    uint32_t hangStill() const {return still_checks_;}
     /* msm's recover_worker: the job on the hung fence is the guilty one (its VM is marked, NativeAdrenoVm::noteHang), the ring fence
      * moves past it, restart resets the GPU, the guilty job is retired, then every later job is submitted again with its own fence
      * (a job of an unusable VM without its buffers). Callers serialize this with every other method. A failed restart poisons. */

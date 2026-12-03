@@ -141,8 +141,10 @@ IOReturn NativeAdrenoRing::stallState(uint32_t *out)
         0x0210,0x0211,0x0212,0x0213,0x0201,0x0821,0x0825,0x0824,RingRptr,RingWptr,
         0x0928,0x0929,0x092a,0x092b,0x092c,0x092d,0x0a66,0x0a6d,0x0a70,0x0a74,0x0a71,0x0a72};
     if(!out)return kIOReturnBadArgument;
+    /* Diagnostics only: a read the board refuses (a register outside its read list) is no GPU failure, so it never poisons the ring.
+     * G7f-1/G7f-1b (amethyst): this read poisoned the ring 50 ms into a long job, and every wait after it reported the ring dead. */
     for(uint32_t i=0;i<NativeAdrenoRingStallWords;++i)
-        if(io_.read32(io_.cookie,regs[i],&out[i]))return poison();
+        if(io_.read32(io_.cookie,regs[i],&out[i])) {out[0]=regs[i];return kIOReturnNotReadable;}
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoRing::kick()
@@ -156,7 +158,8 @@ IOReturn NativeAdrenoRing::drainBus(uint32_t *ack)
     enum : uint32_t {GbifHalt = 0x3c45, GbifHaltAck = 0x3c46, ClientHalt = 1u, ArbHalt = 2u};
     if(!attached_ || poisoned_ || !ack)return kIOReturnNotReady;
     ack[0]=ack[1]=0;
-    if(io_.write32(io_.cookie,GbifHalt,ClientHalt))return poison();
+    /* A refused first write never reached the bus (the board's write guard): nothing halted, nothing to poison. */
+    if(io_.write32(io_.cookie,GbifHalt,ClientHalt))return kIOReturnNotPermitted;
     for(unsigned i=0;i<20000 && !(ack[0]&ClientHalt);++i)if(io_.read32(io_.cookie,GbifHaltAck,&ack[0]))return poison();
     if(io_.write32(io_.cookie,GbifHalt,ClientHalt|ArbHalt))return poison();
     for(unsigned i=0;i<20000 && !(ack[1]&ArbHalt);++i)if(io_.read32(io_.cookie,GbifHaltAck,&ack[1]))return poison();

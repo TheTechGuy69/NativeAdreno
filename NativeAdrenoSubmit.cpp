@@ -55,6 +55,9 @@ extern "C" {volatile uint32_t native_adreno_fence_pending[8];}
  * timed-out waits that fence had seen when it did. */
 /* [4] bus drains, [5] client halt acknowledge, [6] arbiter halt acknowledge, [7] the fence of the last drain, [8] drains after which that fence completed */
 extern "C" {volatile uint32_t native_adreno_unstick[15];}
+/* The stall snapshot and stage 3 (G7f-1c-a): [0] snapshots taken, [1] snapshots the board refused (a register outside its read list),
+ * [2] the register of the last refusal, [3] bus drains the board refused (the first halt write never reached the bus). */
+extern "C" {volatile uint32_t native_adreno_snapshot[4];}
 /* The IBs of the last submissions: [slot] fence, iova low/high, bytes, then the first 28 dwords of the first IB (read as the kernel maps it). */
 extern "C" {volatile uint32_t native_adreno_ib_log[4][4+28];volatile uint32_t native_adreno_ib_log_count;}
 extern "C" volatile uint32_t native_adreno_table_switches[8];
@@ -367,13 +370,14 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
     if(now && stage_due(stall_stage,1,pending,200000)) {
         uint32_t ack[2]={};
         native_adreno_unstick[4]=native_adreno_unstick[4]+1;native_adreno_unstick[7]=stall_fence;stall_stage=3;
-        (void)ring_->drainBus(ack);
+        if(ring_->drainBus(ack)==kIOReturnNotPermitted)native_adreno_snapshot[3]=native_adreno_snapshot[3]+1;
         native_adreno_unstick[5]=ack[0];native_adreno_unstick[6]=ack[1];
     }
     ++stall_timeouts;
     if(!now || !snapshot_due(&stall_snapshots,pending))return;
     uint32_t words[NativeAdrenoRingStallWords]={},fault[4]={};
-    if(ring_->stallState(words))return;
+    if(ring_->stallState(words)) {native_adreno_snapshot[1]=native_adreno_snapshot[1]+1;native_adreno_snapshot[2]=words[0];return;}
+    native_adreno_snapshot[0]=native_adreno_snapshot[0]+1;
     (void)vm_->faultState(fault);
     for(uint32_t i=0;i<4;++i)native_adreno_stall_mem[i]=fault[i];
     uint64_t ib=0;uint32_t size=0;
@@ -490,9 +494,12 @@ IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
     if(!last)return kIOReturnSuccess;
     uint32_t fence=0;
     if(ring_->observeFence(last,nullptr,0,&fence)==NativeAdrenoRingFencePoisoned)return poison();
-    if(fence!=hang_fence_) {hang_fence_=fence;progress_retries_=0;return kIOReturnSuccess;}
-    if(fence>=last || madeProgress())return kIOReturnSuccess;
-    progress_retries_=0;++stats_.hangs;*hung=true;
+    if(fence!=hang_fence_) {hang_fence_=fence;progress_retries_=0;still_checks_=0;return kIOReturnSuccess;}
+    if(fence>=last) {still_checks_=0;return kIOReturnSuccess;}
+    /* The CP state moved: the count starts again (at most three times on one fence, msm's progress retries). */
+    if(madeProgress()) {still_checks_=0;return kIOReturnSuccess;}
+    if(++still_checks_<NativeAdrenoHangChecks)return kIOReturnSuccess;
+    still_checks_=0;progress_retries_=0;++stats_.hangs;*hung=true;
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,const NativeAdrenoRingClock *clock,

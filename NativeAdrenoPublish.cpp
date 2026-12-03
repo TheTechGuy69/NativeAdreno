@@ -156,6 +156,18 @@ extern "C" {volatile uint32_t native_adreno_recovery[8];}
 /* SMMU context faults ended before a restart (NativeAdrenoGpuContext::endFault): [0] how many, then the last one's FSR, FAR lo, FAR hi,
  * FSYNR0. A latched FSR fails every later table operation's proof of the bank, so a restart that left it would poison the tables. */
 extern "C" {volatile uint32_t native_adreno_recovery_fault[5];}
+/* G7f-1c-a: the state a dump needs to tell a dead ring from a slow job. Unlocked, scalars only (a lock here could stall the board's hold loop
+ * behind a 2 s teardown): [0] ring poisoned, [1] submit poisoned, [2] newest fence handed out, [3] newest completed, [4] fences outstanding (the ring's count),
+ * [5] hangcheck checks in a row without progress, [6] hangs counted by the submit object, [7] a restart hook installed. */
+extern "C" void native_adreno_health(uint32_t out[8])
+{
+    for(unsigned i=0;i<8;++i)out[i]=0;
+    NativeAdrenoSubmit *submit=g.submit;NativeAdrenoRing *ring=g.ring;
+    /* Never the job list: it is reallocated as it grows, so an unlocked walk could read freed memory. The ring's counters are plain words. */
+    if(ring) {out[0]=ring->poisoned();out[2]=ring->lastSubmitted();out[3]=ring->completedFence();out[4]=ring->outstanding();}
+    if(submit) {out[1]=submit->poisoned();out[5]=submit->hangStill();out[6]=uint32_t(submit->stats().hangs);}
+    out[7]=g.restart!=nullptr;
+}
 /* The board's GPU restart (a6xx_recover's reset and hw_init), installed before or after publication. */
 extern "C" void native_adreno_set_restart(NativeAdrenoRestart restart,void *cookie)
 {
