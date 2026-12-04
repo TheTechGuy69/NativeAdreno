@@ -168,6 +168,38 @@ extern "C" void native_adreno_health(uint32_t out[8])
     if(submit) {out[1]=submit->poisoned();out[5]=submit->hangStill();out[6]=uint32_t(submit->stats().hangs);}
     out[7]=g.restart!=nullptr;
 }
+/* For the display's CPU copy (NativeLegacyDisplay): the newest fence handed out and the newest one the CP has written, read once without
+ * waiting (observeFence with no clock). The compositor submits a frame's swap when its command buffer is scheduled, not when the GPU
+ * finished it; a display that reads the surface itself waits for the fences handed out before the swap arrived. One ring here, so
+ * UniXNU's job-prefix walk (NativeAdrenoSubmit::fenceProgress) reduces to the fence word. Never blocks: a held lock is detail[2]=1 and
+ * false (the display polls again). detail: [0] the fence word, [1] fences outstanding, [2] 1 lock busy, 2 read, 3 not readable.
+ * False before publication and once the ring or the submit object is poisoned. */
+extern "C" bool native_adreno_fences_detail(uint32_t *submitted,uint32_t *retired,uint32_t *detail)
+{
+    if(detail){detail[0]=detail[1]=detail[2]=0;}
+    if(!g.published || !g.submit || !g.ring || !submitted || !retired)return false;
+    if(!IOLockTryLock(g.lock)) {
+        if(detail)detail[2]=1;
+        return false;
+    }
+    bool known=false;
+    const uint32_t newest=g.ring->lastSubmitted();
+    if(!g.ring->poisoned() && !g.submit->poisoned() && newest) {
+        uint32_t seen=0;
+        const NativeAdrenoRingFence r=g.ring->observeFence(newest,nullptr,0,&seen);
+        if(r==NativeAdrenoRingFenceComplete || r==NativeAdrenoRingFenceTimeout) {
+            *submitted=newest;*retired=r==NativeAdrenoRingFenceComplete && seen<newest?newest:seen;known=true;
+            if(detail){detail[0]=seen;detail[1]=newest-*retired;}
+        }
+    }
+    if(detail)detail[2]=known?2:3;
+    IOLockUnlock(g.lock);
+    return known;
+}
+extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired)
+{
+    return native_adreno_fences_detail(submitted,retired,nullptr);
+}
 /* The board's GPU restart (a6xx_recover's reset and hw_init), installed before or after publication. */
 extern "C" void native_adreno_set_restart(NativeAdrenoRestart restart,void *cookie)
 {
