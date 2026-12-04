@@ -45,8 +45,15 @@ struct CpPeer {
 };
 static CpPeer cp;
 static uint64_t clock_us=0;
+static uint32_t ringmem[8192],fencemem[1024];
+static uint32_t kick_fence;   /* G7f-1f: a CP that finishes this fence only when its write pointer is written again with the same value */
+static unsigned rewrites;
 static int cwrite(void *c,uint32_t reg,uint32_t v)
-{CHECK(c==&cp && reg<cp.regs.size());cp.regs[reg]=v;cp.writes.push_back(reg);return 0;}
+{
+    CHECK(c==&cp && reg<cp.regs.size());
+    if(reg==0x0807 && v==cp.regs[reg]) {++rewrites;if(kick_fence)fencemem[1]=kick_fence;}
+    cp.regs[reg]=v;cp.writes.push_back(reg);return 0;
+}
 static int cread(void *c,uint32_t reg,uint32_t *v)
 {CHECK(c==&cp && v && reg<cp.regs.size());*v=cp.regs[reg];return 0;}
 static int cbarrier(void *c){CHECK(c==&cp);++cp.barriers;return 0;}
@@ -66,7 +73,6 @@ struct Path {
     NativeAdrenoSubmit execbuf;
     NativeAdrenoUserClient client;
 };
-static uint32_t ringmem[8192],fencemem[1024];
 static NativeAdrenoRingIo ringio{&cp,cwrite,cread,cbarrier,nullptr,nullptr};
 static NativeAdrenoRingCache ringcache{&cp,cpublish,cacquire};
 static NativeAdrenoRingClock ringclock{&cp,cnow,cidle};
@@ -108,6 +114,7 @@ static int exposed(Path &p)
 }
 extern "C" volatile uint32_t native_adreno_bo_live[5][8];
 extern "C" volatile uint32_t native_adreno_bo_size[2][8];
+extern "C" volatile uint32_t native_adreno_map_wait[4];
 extern "C" void (*volatile native_adreno_power_probe)(unsigned why);
 static unsigned probes[4];
 static void probe(unsigned why) {CHECK(why<4);++probes[why];}
@@ -143,6 +150,40 @@ int main()
     CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnSuccess);
     CHECK(l[0]==0 && l[1]==0 && l[2]==0 && l[3]==2056 && l[4]==2 && l[5]==2 && l[6]==0 && l[7]==0);
     native_adreno_power_probe=nullptr;
+    /* G7f-1f: a map at the address of a zombie whose fence the CP only passes after a write pointer kick. The wait runs in 1 ms slices through the
+     * submit object, so the early kick (4 ms) rewrites WPTR and the map succeeds; with a CP that never finishes, the map is refused after 500 ms. */
+    {
+        Path q;CHECK(exposed(q)==kIOReturnSuccess);
+        NativeAdrenoAbiParams params{};
+        CHECK(q.client.dispatch(NativeAdrenoMethodQuery,nullptr,0,&params,sizeof params,&ringclock)==kIOReturnSuccess);   /* the map wait's clock */
+        NativeAdrenoAbiBoAlloc one{8192,12,1};NativeAdrenoAbiBoAllocReply x{},y{};
+        CHECK(q.client.allocBo(&one,&x)==kIOReturnSuccess && q.client.allocBo(&one,&y)==kIOReturnSuccess);
+        NativeAdrenoAbiBoMap mx{x.handle,0x800000,3,0,2,0},my{y.handle,0x800000,3,0,2,0};NativeAdrenoAbiBoMapReply r{};
+        CHECK(q.client.mapBo(&mx,&r)==kIOReturnSuccess);
+        NativeAdrenoAbiSubmit job{};job.buffer_count=1;job.buffers[0]={x.handle,0x800000,1024};
+        NativeAdrenoAbiSubmitReply done{};
+        CHECK(q.client.submit(&job,&done,&ringclock)==kIOReturnSuccess && done.fence);
+        NativeAdrenoAbiBoFree fx{x.handle};
+        CHECK(q.client.freeBo(&fx)==kIOReturnSuccess);   /* a zombie at 0x800000 until fence done.fence passes */
+        kick_fence=done.fence;const unsigned r0=rewrites;
+        CHECK(q.client.mapBo(&my,&r)==kIOReturnSuccess && r.iova==0x800000);   /* the early kick finishes the job: the zombie is reaped, the map lands */
+        CHECK(native_adreno_map_wait[0]==1 && native_adreno_map_wait[1]==0 && native_adreno_map_wait[3]>=4 && rewrites==r0+1);
+        CHECK(native_adreno_map_wait[2]>=4 && native_adreno_map_wait[2]<50);   /* cleared by the 4 ms kick, before stage 1 */
+        /* a CP that never finishes: a fresh job and zombie, refused after the 500 ms of slices (the early kick and stage 1 still ran) */
+        NativeAdrenoAbiBoAllocReply z{};
+        CHECK(q.client.allocBo(&one,&z)==kIOReturnSuccess);
+        NativeAdrenoAbiBoMap mz{z.handle,0x800000,3,0,2,0};
+        job.buffers[0]={y.handle,0x800000,1024};
+        CHECK(q.client.submit(&job,&done,&ringclock)==kIOReturnSuccess);
+        NativeAdrenoAbiBoFree fy{y.handle};
+        CHECK(q.client.freeBo(&fy)==kIOReturnSuccess);
+        kick_fence=0;const uint64_t t0=clock_us;const unsigned before=rewrites;
+        CHECK(q.client.mapBo(&mz,&r)==kIOReturnBusy);
+        CHECK(native_adreno_map_wait[0]==2 && native_adreno_map_wait[1]==1 && native_adreno_map_wait[2]>=500 && clock_us-t0>=500000 && rewrites>=before+2);
+        fencemem[1]=done.fence;
+        NativeAdrenoAbiBoFree fz{z.handle};
+        CHECK(q.client.freeBo(&fz)==kIOReturnSuccess && q.client.releaseAll(&ringclock,1000)==kIOReturnSuccess);
+    }
     std::puts("test_bo_live: PASS");
     return 0;
 }

@@ -49,6 +49,7 @@ class NativeAdrenoUserClient final {
     bool grow();
     void releaseEntries();
     void noteLiveBo(Entry &entry,unsigned kind);   /* G7f-1e: a published BO counted live */
+    IOReturn waitZombieFence(uint32_t fence);   /* G7f-1f: up to 500 ms in 1 ms slices through the submit object (the stall handling runs) */
     uint32_t stats_slot_=4;   /* the board log's client row (4: the shared overflow row) */
     NativeAdrenoHandleIndex index_;   /* live handle -> its entries_ index */
     size_t free_hint_=0,live_=0;   /* no free entry below free_hint_; live_ entries are used */

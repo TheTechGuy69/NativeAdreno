@@ -416,7 +416,29 @@ void NativeAdrenoUserClient::reapZombies()
         native_adreno_deferred_frees[3]=native_adreno_deferred_frees[3]-1;
     }
 }
-/* Turnip-style clients reuse a freed address at once: a map over a zombie waits for the zombie's fence (500 ms) and frees it first. */
+/* G7f-1f (PLAN-gpu-G7f.md section 27): maps that waited for a zombie's fence: [0] waits, [1] waits that timed out (the map refused with
+ * kIOReturnBusy, which Turnip turns into VK_ERROR_OUT_OF_DEVICE_MEMORY), [2] the longest wait in ms, [3] 1 ms slices that timed out (each
+ * ran the stall handling: the early kick at 4 ms, stage 1 at 50 ms). */
+extern "C" {volatile uint32_t native_adreno_map_wait[4];}
+/* Turnip-style clients reuse a freed address at once: a map over a zombie waits for the zombie's fence (500 ms) and frees it first. G7f-1e: that
+ * wait was one passive 500 ms observe, so a CP that waited for its write pointer again was never kicked and 27 of 27 waits timed out; it now
+ * waits through the submit object in 1 ms slices, as a client's own fence wait does, so each timed-out slice runs the stall handling. */
+IOReturn NativeAdrenoUserClient::waitZombieFence(uint32_t fence)
+{
+    const uint64_t began=clock_->now_us?clock_->now_us(clock_->cookie):0;
+    IOReturn status=kIOReturnTimeout;
+    for(unsigned slice=0;slice<500 && !fencePassed(fence);++slice) {
+        status=submit_->wait(fence,clock_,1000);
+        if(status==kIOReturnTimeout) {native_adreno_map_wait[3]=native_adreno_map_wait[3]+1;continue;}
+        if(status)break;   /* poisoned or refused: no further wait */
+    }
+    const uint64_t now=clock_->now_us?clock_->now_us(clock_->cookie):0;
+    const uint32_t ms=(uint32_t)((now-began)/1000);
+    native_adreno_map_wait[0]=native_adreno_map_wait[0]+1;
+    if(ms>native_adreno_map_wait[2])native_adreno_map_wait[2]=ms;
+    if(!fencePassed(fence)) {native_adreno_map_wait[1]=native_adreno_map_wait[1]+1;return kIOReturnBusy;}
+    return kIOReturnSuccess;
+}
 IOReturn NativeAdrenoUserClient::waitZombiesAt(uint64_t iova,uint64_t end)
 {
     reapZombies();
@@ -426,7 +448,7 @@ IOReturn NativeAdrenoUserClient::waitZombiesAt(uint64_t iova,uint64_t end)
         const uint64_t zend=entry.iova+entry.memory.bytes();
         if(end<=entry.iova || iova>=zend)continue;
         native_adreno_deferred_frees[2]=native_adreno_deferred_frees[2]+1;
-        if(clock_ && submit_->observeFence(entry.free_fence,clock_,500000)) {}
+        if(clock_)(void)waitZombieFence(entry.free_fence);
         if(!fencePassed(entry.free_fence)) {native_adreno_deferred_frees[5]=native_adreno_deferred_frees[5]+1;return kIOReturnBusy;}
         reapZombies();
         if(entry.used && entry.zombie)return kIOReturnBusy;
