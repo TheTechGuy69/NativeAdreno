@@ -115,6 +115,15 @@ static int exposed(Path &p)
 extern "C" volatile uint32_t native_adreno_bo_live[5][8];
 extern "C" volatile uint32_t native_adreno_bo_size[2][8];
 extern "C" volatile uint32_t native_adreno_map_wait[4];
+extern "C" int (*volatile native_adreno_map_idle)(void *);
+extern "C" volatile uint32_t native_adreno_map_refused_ms[8];
+/* G7f-1g: the board's idle as the phone has it (ag7f_idle_poll): polls under 5 ms apart are one wait, stopped at 50 ms; and a CP that finishes
+ * fence done_at_fence once the clock reaches done_at_us. */
+static unsigned merged_polls;static uint64_t done_at_us;static uint32_t done_at_fence;
+static void finishWhenDue(){if(done_at_fence && clock_us>=done_at_us)fencemem[1]=done_at_fence;}
+static int mergedIdle(void *c){CHECK(c==&cp);clock_us+=20;finishWhenDue();return ++merged_polls>2500?1:0;}
+static unsigned own_polls;
+static int ownIdle(void *c){CHECK(c==&cp);clock_us+=20;++own_polls;finishWhenDue();return 0;}
 extern "C" void (*volatile native_adreno_power_probe)(unsigned why);
 static unsigned probes[4];
 static void probe(unsigned why) {CHECK(why<4);++probes[why];}
@@ -183,6 +192,40 @@ int main()
         fencemem[1]=done.fence;
         NativeAdrenoAbiBoFree fz{z.handle};
         CHECK(q.client.freeBo(&fz)==kIOReturnSuccess && q.client.releaseAll(&ringclock,1000)==kIOReturnSuccess);
+    }
+    /* G7f-1g: with the merged board idle the 1 ms slices end early (the map refused well before 500 ms, as G7f-1f boot 2: 19 ms); with the map's
+     * own idle the slices span the 500 ms and the map lands when the job finishes at 200 ms. Each refused wait's length is kept. */
+    {
+        Path q;CHECK(exposed(q)==kIOReturnSuccess);
+        NativeAdrenoRingClock board{&cp,cnow,mergedIdle};
+        NativeAdrenoAbiParams params{};
+        CHECK(q.client.dispatch(NativeAdrenoMethodQuery,nullptr,0,&params,sizeof params,&board)==kIOReturnSuccess);
+        NativeAdrenoAbiBoAlloc one{8192,12,1};NativeAdrenoAbiBoAllocReply a{},b{},c{};
+        CHECK(q.client.allocBo(&one,&a)==kIOReturnSuccess && q.client.allocBo(&one,&b)==kIOReturnSuccess && q.client.allocBo(&one,&c)==kIOReturnSuccess);
+        NativeAdrenoAbiBoMap ma{a.handle,0x800000,3,0,2,0},mb{b.handle,0x800000,3,0,2,0},mc{c.handle,0x800000,3,0,2,0};NativeAdrenoAbiBoMapReply r{};
+        CHECK(q.client.mapBo(&ma,&r)==kIOReturnSuccess);
+        NativeAdrenoAbiSubmit job{};job.buffer_count=1;job.buffers[0]={a.handle,0x800000,1024};NativeAdrenoAbiSubmitReply done{};
+        CHECK(q.client.submit(&job,&done,&board)==kIOReturnSuccess);
+        NativeAdrenoAbiBoFree fa{a.handle};CHECK(q.client.freeBo(&fa)==kIOReturnSuccess);
+        const uint32_t waits0=native_adreno_map_wait[0],refused0=native_adreno_map_wait[1];
+        kick_fence=0;native_adreno_map_idle=nullptr;merged_polls=0;done_at_fence=done.fence;done_at_us=clock_us+200000;
+        uint64_t t0=clock_us;
+        CHECK(q.client.mapBo(&mb,&r)==kIOReturnBusy);   /* G7f-1f's behaviour: refused early */
+        const uint32_t early=native_adreno_map_refused_ms[refused0%8];
+        CHECK(native_adreno_map_wait[1]==refused0+1 && early<100 && clock_us-t0<200000 && fencemem[1]!=done.fence);
+        native_adreno_map_idle=ownIdle;own_polls=0;merged_polls=0;t0=clock_us;
+        CHECK(q.client.mapBo(&mb,&r)==kIOReturnSuccess && r.iova==0x800000);   /* the own idle: waits until the job finishes */
+        CHECK(native_adreno_map_wait[0]==waits0+2 && native_adreno_map_wait[1]==refused0+1 && own_polls>0 && merged_polls==0 && clock_us>=done_at_us);
+        /* a job that never finishes: refused after the full 500 ms, and that length is kept */
+        job.buffers[0]={b.handle,0x800000,1024};
+        CHECK(q.client.submit(&job,&done,&board)==kIOReturnSuccess);
+        NativeAdrenoAbiBoFree fb{b.handle};CHECK(q.client.freeBo(&fb)==kIOReturnSuccess);
+        done_at_fence=0;t0=clock_us;
+        CHECK(q.client.mapBo(&mc,&r)==kIOReturnBusy);
+        CHECK(native_adreno_map_wait[1]==refused0+2 && native_adreno_map_refused_ms[(refused0+1)%8]>=500 && clock_us-t0>=500000);
+        native_adreno_map_idle=nullptr;fencemem[1]=done.fence;
+        NativeAdrenoAbiBoFree fc{c.handle};
+        CHECK(q.client.freeBo(&fc)==kIOReturnSuccess && q.client.releaseAll(&ringclock,1000)==kIOReturnSuccess);
     }
     std::puts("test_bo_live: PASS");
     return 0;

@@ -420,15 +420,23 @@ void NativeAdrenoUserClient::reapZombies()
  * kIOReturnBusy, which Turnip turns into VK_ERROR_OUT_OF_DEVICE_MEMORY), [2] the longest wait in ms, [3] 1 ms slices that timed out (each
  * ran the stall handling: the early kick at 4 ms, stage 1 at 50 ms). */
 extern "C" {volatile uint32_t native_adreno_map_wait[4];}
+/* G7f-1g (PLAN-gpu-G7f.md section 31): G7f-1f boot 2's map waits ended in 19 ms, not 500 ms: the board's idle callback counts polls under 5 ms apart as
+ * one wait and stops it at 50 ms, so the back-to-back slices were one wait for it and every slice after that returned at its first poll. The board
+ * installs native_adreno_map_idle for these waits: a pause between two polls and its own stops (GX lost, the service closed), but no 50 ms bound.
+ * Without it the dispatch clock's idle is used (G7f-1f). native_adreno_map_refused_ms: how long each refused map waited, the newest 8 (slot =
+ * the refusal's number, native_adreno_map_wait[1], modulo 8). */
+extern "C" {int (*volatile native_adreno_map_idle)(void *);volatile uint32_t native_adreno_map_refused_ms[8];}
 /* Turnip-style clients reuse a freed address at once: a map over a zombie waits for the zombie's fence (500 ms) and frees it first. G7f-1e: that
  * wait was one passive 500 ms observe, so a CP that waited for its write pointer again was never kicked and 27 of 27 waits timed out; it now
  * waits through the submit object in 1 ms slices, as a client's own fence wait does, so each timed-out slice runs the stall handling. */
 IOReturn NativeAdrenoUserClient::waitZombieFence(uint32_t fence)
 {
     const uint64_t began=clock_->now_us?clock_->now_us(clock_->cookie):0;
+    int (*own)(void *)=native_adreno_map_idle;
+    const NativeAdrenoRingClock map_clock{clock_->cookie,clock_->now_us,own?own:clock_->idle};
     IOReturn status=kIOReturnTimeout;
     for(unsigned slice=0;slice<500 && !fencePassed(fence);++slice) {
-        status=submit_->wait(fence,clock_,1000);
+        status=submit_->wait(fence,&map_clock,1000);
         if(status==kIOReturnTimeout) {native_adreno_map_wait[3]=native_adreno_map_wait[3]+1;continue;}
         if(status)break;   /* poisoned or refused: no further wait */
     }
@@ -436,7 +444,10 @@ IOReturn NativeAdrenoUserClient::waitZombieFence(uint32_t fence)
     const uint32_t ms=(uint32_t)((now-began)/1000);
     native_adreno_map_wait[0]=native_adreno_map_wait[0]+1;
     if(ms>native_adreno_map_wait[2])native_adreno_map_wait[2]=ms;
-    if(!fencePassed(fence)) {native_adreno_map_wait[1]=native_adreno_map_wait[1]+1;return kIOReturnBusy;}
+    if(!fencePassed(fence)) {
+        native_adreno_map_refused_ms[native_adreno_map_wait[1]%8]=ms;
+        native_adreno_map_wait[1]=native_adreno_map_wait[1]+1;return kIOReturnBusy;
+    }
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoUserClient::waitZombiesAt(uint64_t iova,uint64_t end)
