@@ -48,8 +48,37 @@ void NativeAdrenoUserClient::publish(Entry &entry)
     entry.used=true;entry.handle=next_handle_++;entry.token=entry.index+1;++live_;
     index_.insert(entry.handle,entry.index);
 }
+/* G7f-1e (PLAN-gpu-G7f.md section 24, M2): live BO memory by client slot (4: the shared overflow row), counted from publication to the clear()
+ * that follows a successful release (a deferred free stays live until it is reaped): [0] pool KiB, [1] system KiB (contiguous included),
+ * [2] imported KiB, [3] the highest pool + system KiB, [4] own BOs made, [5] own BOs released, [6] imports made, [7] imports released. */
+extern "C" {volatile uint32_t native_adreno_bo_live[5][8];}
+/* G7f-1e: own BOs by size, all clients: [0][i] how many, [1][i] MiB (each rounded up); bucket i < 7 holds sizes up to 16 KiB << 2i (16 KiB,
+ * 64 KiB, 256 KiB, 1 MiB, 4 MiB, 16 MiB, 64 MiB), [7] anything larger. */
+extern "C" {volatile uint32_t native_adreno_bo_size[2][8];}
+static unsigned boBucket(uint64_t bytes) {unsigned b=0;while(b<7 && bytes>(UINT64_C(16384)<<(2*b)))++b;return b;}
+void NativeAdrenoUserClient::noteLiveBo(Entry &entry,unsigned kind)
+{
+    const uint32_t slot=stats_slot_<4?stats_slot_:4;
+    const uint64_t bytes=entry.memory.bytes();
+    entry.live_kib=(uint32_t)(bytes>>10);entry.live_kind=(uint8_t)kind;entry.live_slot=(uint8_t)slot;
+    volatile uint32_t *l=native_adreno_bo_live[slot];
+    l[kind-1]=l[kind-1]+entry.live_kib;
+    if(kind==3) {l[6]=l[6]+1;return;}
+    l[4]=l[4]+1;
+    if(l[0]+l[1]>l[3])l[3]=l[0]+l[1];
+    const unsigned b=boBucket(bytes);
+    native_adreno_bo_size[0][b]=native_adreno_bo_size[0][b]+1;
+    native_adreno_bo_size[1][b]=native_adreno_bo_size[1][b]+(uint32_t)((bytes+(UINT64_C(1)<<20)-1)>>20);
+}
 void NativeAdrenoUserClient::clear(Entry &entry)
 {
+    if(entry.live_kind) {
+        volatile uint32_t *l=native_adreno_bo_live[entry.live_slot];
+        const unsigned k=entry.live_kind-1u;
+        l[k]=l[k]>=entry.live_kib?l[k]-entry.live_kib:0u;
+        if(entry.live_kind==3)l[7]=l[7]+1;else l[5]=l[5]+1;
+        entry.live_kib=0;entry.live_kind=0;entry.live_slot=0;
+    }
     if(entry.used && live_)--live_;
     index_.erase(entry.handle);
     const size_t index=entry.index;if(index<free_hint_)free_hint_=index;
@@ -275,6 +304,7 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
     }
     publish(*entry);
     entry->mapped=0;entry->iova=0;entry->mapped_state=false;
+    noteLiveBo(*entry,entry->memory.pooled()?1u:2u);
     reply->handle=entry->handle;
     return kIOReturnSuccess;
 }
@@ -300,6 +330,7 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
     }
     publish(*entry);
     entry->mapped=0;entry->iova=0;entry->mapped_state=false;entry->imported=true;
+    noteLiveBo(*entry,3);
     reply->handle=entry->handle;
     native_adreno_import_live[0]=native_adreno_import_live[0]+1;
     {

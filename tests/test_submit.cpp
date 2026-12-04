@@ -47,6 +47,9 @@ struct CpPeer {
 static CpPeer cp;
 extern "C" volatile uint32_t native_adreno_snapshot[4];
 extern "C" volatile uint32_t native_adreno_wptr_diag[10];
+extern "C" void (*volatile native_adreno_power_probe)(unsigned why);
+static unsigned power_probes[4];
+static void powerProbe(unsigned why) {CHECK(why<4);++power_probes[why];}
 static uint64_t clock_us=0;
 static int cwrite(void *c,uint32_t reg,uint32_t v)
 {CHECK(c==&cp && reg<cp.regs.size());if(reg==cp.refuse_write)return 1;cp.regs[reg]=v;cp.writes.push_back(reg);return 0;}
@@ -263,7 +266,9 @@ int main()
         cp.refuse_read=0x0210;cp.refuse_write=0x3c45;
         CHECK(p.ring.stallState(words)==kIOReturnNotReadable && words[0]==0x0210 && !p.ring.poisoned());
         CHECK(p.ring.drainBus(ack)==kIOReturnNotPermitted && !p.ring.poisoned());
+        native_adreno_power_probe=powerProbe;   /* G7f-1e */
         CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnSuccess);
+        const unsigned healthy=power_probes[0];
         const uint32_t refused=native_adreno_snapshot[1],drains=native_adreno_snapshot[3],kicks=native_adreno_wptr_diag[0],landed=native_adreno_wptr_diag[1];
         for(unsigned n=0;n<4;++n)CHECK(p.submit.wait(fence,&ringclock,120000)==kIOReturnTimeout);   /* 480 ms: stage 1, snapshot, stage 3 */
         CHECK(native_adreno_snapshot[1]>refused && native_adreno_snapshot[2]==0x0210 && native_adreno_snapshot[3]==drains+1);
@@ -271,8 +276,21 @@ int main()
         /* G7f-1d: one early re-kick at 4 ms, after reading WPTR: the peer holds the driver's value (the write landed). */
         CHECK(native_adreno_wptr_diag[0]==kicks+1 && native_adreno_wptr_diag[1]==landed+1 && native_adreno_wptr_diag[5]==native_adreno_wptr_diag[6]);
         CHECK(native_adreno_wptr_diag[9]>=1);   /* stage 1 still ran at 50 ms */
+        /* G7f-1e: the power readings at the early kick and at stage 1, none for a cleared stall yet, no healthy one from the waits */
+        CHECK(power_probes[1]==1 && power_probes[3]==1 && power_probes[2]==0 && power_probes[0]==healthy);
         fencemem[1]=fence;
         CHECK(p.submit.wait(fence,&ringclock,1000)==kIOReturnSuccess && p.submit.outstanding()==0);
+        /* G7f-1e: a stall that ends after the early kick and before stage 1 is read once more (why 2), when the next job's wait times out */
+        uint32_t second=0,third=0;
+        CHECK(p.submit.submit(&buffer,1,0,&second)==kIOReturnSuccess);
+        for(unsigned n=0;n<4;++n)CHECK(p.submit.wait(second,&ringclock,3000)==kIOReturnTimeout);   /* 12 ms */
+        CHECK(power_probes[1]==2 && power_probes[3]==1);   /* kicked at 4 ms, stage 1 not reached */
+        fencemem[1]=second;
+        CHECK(p.submit.submit(&buffer,1,0,&third)==kIOReturnSuccess && p.submit.wait(third,&ringclock,1000)==kIOReturnTimeout);
+        CHECK(power_probes[2]==1);
+        fencemem[1]=third;
+        CHECK(p.submit.wait(third,&ringclock,1000)==kIOReturnSuccess && p.submit.outstanding()==0);
+        native_adreno_power_probe=nullptr;
         /* With the registers readable the snapshot is taken. */
         cp.refuse_read=0;cp.refuse_write=0;
         CHECK(p.ring.stallState(words)==kIOReturnSuccess);

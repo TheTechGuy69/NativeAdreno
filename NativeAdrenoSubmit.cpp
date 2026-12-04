@@ -53,6 +53,11 @@ static bool stall_kicked;   /* G7f-1d: the early re-kick (write pointer only) ra
  * (the write was lost), [3] WPTR not readable, [4] stalls that ended before stage 1, [5] the last WPTR read, [6] the driver's value then,
  * [7] the AHB fence status then, [8] early kicks that found the CP clock off (0xdeafbead), [9] stage-1 recoveries after an early kick. */
 extern "C" {volatile uint32_t native_adreno_wptr_diag[10];}
+/* G7f-1e (PLAN-gpu-G7f.md section 24, P1/P2): the board's power and clock readings, reads only. why: 0 every 64th submission (healthy, just
+ * after its write pointer), 1 the early kick (before its write), 2 a stall that ended after the early kick and before stage 1, 3 stage 1 at
+ * 50 ms (before its TLBI and kick). Null (host, earlier boards): nothing is read. */
+extern "C" {void (*volatile native_adreno_power_probe)(unsigned why);}
+static void powerProbe(unsigned why) {void (*probe)(unsigned)=native_adreno_power_probe;if(probe)probe(why);}
 static uint64_t stall_began_us,stall_last_us;   /* the fence's first and latest timed-out wait */
 /* How long fences stayed pending from their first timed-out wait to their last: [i] under 1 << i ms for i < 7, [7] 64 ms or more. */
 extern "C" {volatile uint32_t native_adreno_fence_pending[8];}
@@ -311,6 +316,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     job->context=ring_->context();job->word_count=word_count;
     for(size_t i=0;i<word_count;++i)job->words[i]=words[i];
     ++stats_.submissions;
+    {static uint32_t power_turn;if(!(power_turn++&63))powerProbe(0);}
     if(outstanding()>stats_.peak_jobs)stats_.peak_jobs=outstanding();
     *fence=value;
     return kIOReturnSuccess;
@@ -355,7 +361,7 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
             native_adreno_unstick[8+stall_stage]=native_adreno_unstick[8+stall_stage]+1;
             if(stall_timeouts>native_adreno_unstick[12])native_adreno_unstick[12]=stall_timeouts;
         }
-        if(stall_kicked && !stall_stage && stall_timeouts)native_adreno_wptr_diag[4]=native_adreno_wptr_diag[4]+1;
+        if(stall_kicked && !stall_stage && stall_timeouts) {native_adreno_wptr_diag[4]=native_adreno_wptr_diag[4]+1;powerProbe(2);}
         stall_fence=next;stall_timeouts=0;stall_stage=0;stall_kicked=false;
     }
     stall_last_us=now;
@@ -381,10 +387,12 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
             if(e[3]==0xdeafbeadu)native_adreno_wptr_diag[8]=native_adreno_wptr_diag[8]+1;
             native_adreno_wptr_diag[5]=e[0];native_adreno_wptr_diag[6]=e[1];native_adreno_wptr_diag[7]=e[2];
         }
+        powerProbe(1);
         (void)ring_->kick();
     }
     if(now && stage_due(stall_stage,0,pending,50000)) {
         if(stall_kicked)native_adreno_wptr_diag[9]=native_adreno_wptr_diag[9]+1;
+        powerProbe(3);
         native_adreno_unstick[0]=native_adreno_unstick[0]+1;native_adreno_unstick[1]=stall_fence;stall_stage=1;
         (void)vm_->invalidateTlb();(void)ring_->kick();
     }
