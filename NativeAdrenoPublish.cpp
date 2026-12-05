@@ -602,6 +602,10 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
 /* Fence waits as the callers see them (int-147; method 6's own statistics count every poll): [0] waits, [1] us waited in total, [2] pauses
  * taken outside the connection lock, [3] the longest wait in us. */
 extern "C" {volatile uint64_t native_adreno_wait_outer[4];}
+/* G7f-2a: map waits run outside the lock (runCore): [0] maps that waited for a zombie, [1] of them passed after more than 500 ms (refused before
+ * G7f-2a), [2] the longest wait in ms. native_adreno_map_slow_ms: those slow waits' lengths, the newest 8. A refusal comes only after 2 s. */
+enum : uint32_t {NativeAdrenoMapZombieMs=2000};
+extern "C" {volatile uint32_t native_adreno_map_outer[3];volatile uint32_t native_adreno_map_slow_ms[8];}
 static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const void *input,size_t input_size,void *output,size_t output_size)
 {
     if(method==NativeAdrenoMethodSetMetadata && input && input_size==sizeof(NativeAdrenoAbiMetadata)) {
@@ -641,6 +645,50 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         }
         native_adreno_wait_outer[0]=native_adreno_wait_outer[0]+1;native_adreno_wait_outer[1]=native_adreno_wait_outer[1]+waited;
         if(waited>native_adreno_wait_outer[3])native_adreno_wait_outer[3]=waited;
+    } else if(method==NativeAdrenoMethodBoMap && !connection->kernel_ && g.clock.now_us) {
+        /* G7f-2a (PLAN-gpu-G7f.md section 39): a map over a zombie waited for the zombie's fence inside the lock (G7f-1f/1g: up to 500 ms), so
+         * every other thread's submit, map and fence poll stood still behind it (int-147's rule for fence waits), and at 500 ms the map was
+         * refused: Turnip's command stream lost its BO and wrote through NULL (D0, D1a). Now the core hands the wait back; it runs here in 1 ms
+         * slices with the lock released between them, the map runs again once the fence passed, and only after NativeAdrenoMapZombieMs is it
+         * refused. */
+        const uint64_t began=g.clock.now_us(g.clock.cookie);
+        bool waited=false,refused=false;
+        for(;;) {
+            IOLockLock(g.lock);
+            if(!connection->live_) {IOLockUnlock(g.lock);status=kIOReturnNotReady;break;}
+            NativeAdrenoUserClient *core=connection->core_;
+            core->deferZombieWaits(true);
+            status=core->dispatch(method,input,input_size,output,output_size,&g.clock);
+            uint32_t fence=0;
+            const bool pending=status==kIOReturnBusy && core->takeZombieFence(&fence);
+            core->deferZombieWaits(false);
+            if(!pending) {
+                if(!status)
+                    if(NativeAdrenoClientRecord *record=clientRecord(connection->name_))
+                        if(core->windowPeak()>>20>record->peak_mib)record->peak_mib=uint32_t(core->windowPeak()>>20);
+                IOLockUnlock(g.lock);
+                break;
+            }
+            waited=true;
+            const IOReturn slice=core->zombieSlice(fence,&g.clock);
+            IOLockUnlock(g.lock);
+            if(slice==kIOReturnSuccess)continue;   /* the fence passed: map again */
+            if(slice!=kIOReturnTimeout || g.clock.now_us(g.clock.cookie)-began>=uint64_t(NativeAdrenoMapZombieMs)*1000) {
+                refused=true;status=kIOReturnBusy;break;
+            }
+        }
+        if(waited) {
+            const uint32_t ms=uint32_t((g.clock.now_us(g.clock.cookie)-began)/1000);
+            IOLockLock(g.lock);
+            if(connection->live_)connection->core_->noteZombieWait(ms,refused);
+            IOLockUnlock(g.lock);
+            native_adreno_map_outer[0]=native_adreno_map_outer[0]+1;
+            if(!refused && ms>500) {   /* would have been refused before G7f-2a */
+                native_adreno_map_slow_ms[native_adreno_map_outer[1]%8]=ms;
+                native_adreno_map_outer[1]=native_adreno_map_outer[1]+1;
+            }
+            if(ms>native_adreno_map_outer[2])native_adreno_map_outer[2]=ms;
+        }
     } else {
         IOLockLock(g.lock);
         status=connection->live_?connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock):kIOReturnNotReady;

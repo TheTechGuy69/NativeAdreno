@@ -450,6 +450,29 @@ IOReturn NativeAdrenoUserClient::waitZombieFence(uint32_t fence)
     }
     return kIOReturnSuccess;
 }
+IOReturn NativeAdrenoUserClient::zombieSlice(uint32_t fence,const NativeAdrenoRingClock *clock)
+{
+    if(!clock || !submit_)return kIOReturnNotReady;
+    clock_=clock;
+    if(fencePassed(fence))return kIOReturnSuccess;
+    int (*own)(void *)=native_adreno_map_idle;
+    const NativeAdrenoRingClock map_clock{clock->cookie,clock->now_us,own?own:clock->idle};
+    const IOReturn status=submit_->wait(fence,&map_clock,1000);
+    if(fencePassed(fence))return kIOReturnSuccess;
+    if(status==kIOReturnTimeout || !status) {native_adreno_map_wait[3]=native_adreno_map_wait[3]+1;return kIOReturnTimeout;}
+    return status;   /* poisoned or refused: the caller stops waiting */
+}
+void NativeAdrenoUserClient::noteZombieWait(uint32_t ms,bool refused)
+{
+    native_adreno_deferred_frees[2]=native_adreno_deferred_frees[2]+1;
+    native_adreno_map_wait[0]=native_adreno_map_wait[0]+1;
+    if(ms>native_adreno_map_wait[2])native_adreno_map_wait[2]=ms;
+    if(refused) {
+        native_adreno_deferred_frees[5]=native_adreno_deferred_frees[5]+1;
+        native_adreno_map_refused_ms[native_adreno_map_wait[1]%8]=ms;
+        native_adreno_map_wait[1]=native_adreno_map_wait[1]+1;
+    }
+}
 IOReturn NativeAdrenoUserClient::waitZombiesAt(uint64_t iova,uint64_t end)
 {
     reapZombies();
@@ -458,6 +481,7 @@ IOReturn NativeAdrenoUserClient::waitZombiesAt(uint64_t iova,uint64_t end)
         if(!entry.used || !entry.zombie || !entry.mapped_state)continue;
         const uint64_t zend=entry.iova+entry.memory.bytes();
         if(end<=entry.iova || iova>=zend)continue;
+        if(defer_zombie_waits_ && !fencePassed(entry.free_fence)) {pending_zombie_fence_=entry.free_fence;pending_zombie_=true;return kIOReturnBusy;}
         native_adreno_deferred_frees[2]=native_adreno_deferred_frees[2]+1;
         if(clock_)(void)waitZombieFence(entry.free_fence);
         if(!fencePassed(entry.free_fence)) {native_adreno_deferred_frees[5]=native_adreno_deferred_frees[5]+1;return kIOReturnBusy;}

@@ -85,11 +85,22 @@ class NativeAdrenoUserClient final {
     bool fencePassed(uint32_t fence);
     void reapZombies();
     IOReturn waitZombiesAt(uint64_t iova,uint64_t end);
+    /* G7f-2a: a map that meets a zombie at its address returns kIOReturnBusy with the zombie's fence here instead of waiting inside the
+     * connection lock; the caller waits outside it (zombieSlice) and runs the map again. */
+    bool defer_zombie_waits_=false,pending_zombie_=false;
+    uint32_t pending_zombie_fence_=0;
     Entry *find(uint64_t);
     Entry *free();
     void clear(Entry &);
     void publish(Entry &);
 public:
+    /* G7f-2a (PLAN-gpu-G7f.md section 39): the connection's map loop. deferZombieWaits(true) makes mapBo hand a zombie wait back; takeZombieFence
+     * returns it once; zombieSlice waits one 1 ms slice for it through the submit object (the stall handling runs) and returns kIOReturnSuccess once
+     * the fence passed; noteZombieWait counts the whole wait as waitZombieFence does (native_adreno_map_wait, native_adreno_map_refused_ms). */
+    void deferZombieWaits(bool on) {defer_zombie_waits_=on;if(!on)pending_zombie_=false;}
+    bool takeZombieFence(uint32_t *fence) {if(!pending_zombie_)return false;pending_zombie_=false;*fence=pending_zombie_fence_;return true;}
+    IOReturn zombieSlice(uint32_t fence,const NativeAdrenoRingClock *clock);
+    void noteZombieWait(uint32_t ms,bool refused);
     NativeAdrenoUserClient()=default;
     ~NativeAdrenoUserClient()=default;
     NativeAdrenoUserClient(const NativeAdrenoUserClient &)=delete;
