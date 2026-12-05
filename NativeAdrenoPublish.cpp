@@ -259,6 +259,7 @@ class AGXDeviceUserClient : public IOUserClient {
     bool kernel_=false;
     NativeAdrenoUserClient *core_=nullptr;   /* own core; deleted in free(), so a call that raced the close sees live_ false, never freed memory */
     NativeAdrenoProcessVm *space_=nullptr;   /* a user connection's own address space */
+    uint8_t torn_=0;   /* G7f-2j: teardown steps already done (1 released, 2 address space forgotten): a retry resumes after them */
     unsigned row_=4;
     char name_[20]{};
     /* One user-view descriptor per BO token, reused by every clientMemoryForType call. IOConnectUnmapMemory64 asks clientMemoryForType for
@@ -441,8 +442,10 @@ IOReturn AGXDeviceUserClient::teardown(uint32_t timeout_us,uint32_t *step)
     *step=0;
     if(!live_)return kIOReturnSuccess;
     const uint64_t peak=core_->windowPeak();
-    *step=1;IOReturn status=core_->releaseAll(&g.clock,timeout_us);
-    if(!status && space_) {*step=2;status=g.submit->forgetVm(space_->vm(),&g.clock,timeout_us);}
+    /* G7f-2j: releaseAll closes the core, so a retry after a later step failed must not run it again (it would answer NotReady forever). */
+    IOReturn status=kIOReturnSuccess;
+    if(!(torn_&1)) {*step=1;status=core_->releaseAll(&g.clock,timeout_us);if(!status)torn_|=1;}
+    if(!status && space_ && !(torn_&2)) {*step=2;status=g.submit->forgetVm(space_->vm(),&g.clock,timeout_us);if(!status)torn_|=2;}
     /* The address space goes once the GPU no longer runs it: idle, and the kernel table back in the bank if it was installed. */
     if(!status && space_) {*step=3;status=g.context->destroyVm(space_);if(!status)space_=nullptr;}
     /* A failed teardown leaves the objects (and the address space) live: nothing is forced or reused. */
