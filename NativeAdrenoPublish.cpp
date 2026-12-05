@@ -26,8 +26,11 @@
 
 extern "C" void proc_selfname(char *, int);
 extern "C" volatile uint32_t native_adreno_table_switches[8];
-/* The plugin's telemetry table (rows of text the Metal bridge keeps), sent as markers: 0xC000|row starts a row, 0x8000|(a<<7)|b appends two characters. */
-extern "C" {char native_adreno_metal_rows[48][96];volatile uint32_t native_adreno_metal_rows_seq;}
+/* The plugin's telemetry table (rows of text the Metal bridge keeps), sent as markers: 0xC000|row starts a row, 0x8000|(a<<7)|b appends two characters.
+ * G7f-2b (M1): 64 rows (the marker carries 6 bits); 48..63 are the blur trace's (asteroids-blur-trace=1). */
+extern "C" {char native_adreno_metal_rows[64][96];volatile uint32_t native_adreno_metal_rows_seq;}
+/* G7f-2b: the table's size, for readers built from older sources (absent before G7f-2b = 48 rows). */
+extern "C" {extern const uint32_t native_adreno_metal_row_count;const uint32_t native_adreno_metal_row_count=64;}
 
 extern "C" {
 struct NativeAdrenoMetalDiag native_adreno_metal_diag;
@@ -846,12 +849,12 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
         /* Text stream into report2, one character per marker: 0x7fff starts a line, 0x70cc appends character cc. It needs no connection,
          * so the plugin's Turnip watchdog can report while Turnip itself holds its connection slot. Not counted as markers. */
         if(value>=0x8000) {
-            static unsigned row=48,length;
+            static unsigned row=64,length;   /* 64: no row started yet */
             if(value>=0xC000) {
                 row=value&0x3f;length=0;
-                if(row<48)memset(native_adreno_metal_rows[row],0,sizeof(native_adreno_metal_rows[row]));
+                if(row<64)memset(native_adreno_metal_rows[row],0,sizeof(native_adreno_metal_rows[row]));
                 native_adreno_metal_rows_seq=native_adreno_metal_rows_seq+1;
-            } else if(row<48) {
+            } else if(row<64) {
                 const char pair[2]={char((value>>7)&0x7f),char(value&0x7f)};
                 for(unsigned i=0;i<2;++i)if(pair[i] && length<sizeof(native_adreno_metal_rows[row])-1)native_adreno_metal_rows[row][length++]=pair[i];
             }
