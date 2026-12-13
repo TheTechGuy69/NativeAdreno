@@ -72,7 +72,7 @@ extern "C" {volatile uint32_t native_adreno_snapshot[4];}
  * looked, [1] found (1) or not (0: no live mapping covers FAR: never mapped, or freed), [2..3] its handle low/high, [4..5] base low/high,
  * [6] KiB, [7] owner context, [8] the VM's next handle (handles count up: a handle at or above the job's vm_next was mapped after submission),
  * [9..10] the job's address space (pointer low/high, matched to a process by native_adreno_vm_owner, NativeAdrenoPublish.cpp). Reads only. */
-extern "C" {volatile uint32_t native_adreno_far_buffer[11];}
+extern "C" {volatile uint32_t native_adreno_far_buffer[14];}   /* G8b-2: [11] FSR, [12..13] FAR low/high of that snapshot (no fault: FSR 0) */
 /* The IBs of the last submissions: [slot] fence, iova low/high, bytes, then the first 28 dwords of the first IB (read as the kernel maps it). */
 extern "C" {volatile uint32_t native_adreno_ib_log[4][4+28];volatile uint32_t native_adreno_ib_log_count;}
 extern "C" volatile uint32_t native_adreno_table_switches[8];
@@ -425,6 +425,7 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
         f[0]=f[0]+1;f[1]=found?1:0;f[2]=(uint32_t)handle;f[3]=(uint32_t)(handle>>32);f[4]=(uint32_t)base;f[5]=(uint32_t)(base>>32);
         f[6]=(uint32_t)(bytes>>10);f[7]=owner;f[8]=(uint32_t)in->nextHandle();
         f[9]=(uint32_t)(uintptr_t)in;f[10]=(uint32_t)((uint64_t)(uintptr_t)in>>32);
+        f[11]=fault[0];f[12]=fault[1];f[13]=fault[2];
     }
     uint64_t ib=0;uint32_t size=0;
     /* The IBs are the stalled job's: read them through its address space (the kernel's maps none of a client's BOs). */
