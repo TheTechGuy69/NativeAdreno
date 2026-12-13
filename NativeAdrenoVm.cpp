@@ -658,6 +658,17 @@ uint64_t NativeAdrenoVm::handleAt(uint64_t iova) const
     }
     return 0;
 }
+bool NativeAdrenoVm::mappingAt(uint64_t iova,uint64_t *handle,uint64_t *base,uint64_t *bytes,uint32_t *owner) const
+{
+    if(!attached_ || !mappings_)return false;
+    for(size_t i=0;i<high_;++i) {
+        const Mapping &m=mappings_[i];
+        if(m.memory && iova>=m.iova && iova-m.iova<m.memory->bytes()) {
+            *handle=m.handle;*base=m.iova;*bytes=m.memory->bytes();*owner=m.owner;return true;
+        }
+    }
+    return false;
+}
 IOReturn NativeAdrenoVm::faultState(uint32_t out[4]) const
 {
     if(!out || !attached_ || poisoned_)return kIOReturnBadArgument;

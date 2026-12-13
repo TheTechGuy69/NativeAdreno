@@ -99,6 +99,16 @@ volatile uint32_t native_adreno_open_log_count;
 struct NativeAdrenoClientRecord native_adreno_client_log[8];
 /* The last text line (the plugin's failure reason) each process other than the render server streamed: process name and a 64-byte line. */
 struct NativeAdrenoClientText native_adreno_client_text[8];
+/* G8b-1 (amethyst PLAN-gpu-G8.md §13.7): per connection, the first non-zero status this driver answered (NativeAdrenoStatusLog.h); the board
+ * probe prints the rows that changed in its next dump. Written under gStatusLock (noteStatus). */
+struct NativeAdrenoStatusLog native_adreno_status_log;
+/* G8b-1 (b0): which process each GPU address space belongs to (the first 32 user connections; an address space is never reused while its
+ * connection lives), so the stall snapshot's faulting job can be named. Written under g.lock at open; read by the board log only. */
+struct NativeAdrenoVmName {const void *vm; char name[20];};
+static struct NativeAdrenoVmName gVmNames[32];
+static uint32_t gVmNamesUsed;
+static IOLock *gStatusLock;   /* G8b-1: native_adreno_status_log's writers */
+
 /* Why the latest mount of a connection failed: [0] 1 no address space, 2 the core's open, 3 the window scope; [1] its IOReturn; [2] the queue base; [3] failures so far. */
 volatile uint32_t native_adreno_mount_fail[4];
 /* Processes that read MetalPluginName (the Metal discovery), first twelve names, with counts. */
@@ -152,6 +162,14 @@ struct Published {
     NativeAdrenoRestart restart=nullptr;
     void *restart_cookie=nullptr;
 } g;
+/* G8b-1 (b0): the process of a GPU address space (gVmNames above). */
+extern "C" const char *native_adreno_vm_owner(const void *vm)
+{
+    if(!vm)return "?";
+    if(vm==g.vm)return "kernel";
+    for(uint32_t i=gVmNamesUsed;i-->0;)if(gVmNames[i].vm==vm)return gVmNames[i].name;   /* newest first: a freed space's address may return */
+    return "?";
+}
 }
 /* GPU hangs (msm hangcheck, NativeAdrenoSubmit::hangCheck) and restarts: [0] hangs, [1] restarts, [2] failed restarts, [3] the last hung
  * fence, [4] the last restart's IOReturn, [5] submissions replayed so far, [6] hangs with a guilty job, [7] hangs of the kernel's own VM. */
@@ -289,6 +307,7 @@ public:
     IOReturn clientMemoryForType(UInt32 type,IOOptionBits *options,IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
     IOReturn externalMethod(uint32_t selector,IOExternalMethodArguments *arguments,
         IOExternalMethodDispatch *dispatch,OSObject *target,void *reference) APPLE_KEXT_OVERRIDE;
+    void noteStatus(uint32_t method,IOReturn status);   /* G8b-1 */
 };
 OSDefineMetaClassAndStructors(AGXDeviceUserClient,IOUserClient)
 
@@ -367,6 +386,10 @@ bool AGXDeviceUserClient::mount(bool kernel)
             for(unsigned i=1;!server && row==4 && i<4;++i)if(!g.rows[i])row=i;
             if(row<4)g.rows[row]=true;
             core->setStatsSlot(row);
+            if(!kernel && vm && gVmNamesUsed<sizeof gVmNames/sizeof gVmNames[0]) {   /* G8b-1 (b0) */
+                gVmNames[gVmNamesUsed].vm=vm;memcpy(gVmNames[gVmNamesUsed].name,name_,sizeof gVmNames[0].name);
+                gVmNames[gVmNamesUsed].name[sizeof gVmNames[0].name-1]=0;++gVmNamesUsed;
+            }
             core_=core;core=nullptr;space_=space;space=nullptr;row_=row;kernel_=kernel;live_=true;ok=true;
             if(kernel)g.kernel_client=true;
             ++g.opened;
@@ -824,6 +847,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
         const IOReturn tunneled=run(header[1],reinterpret_cast<const uint8_t *>(arguments->structureInput)+8,
             arguments->structureInputSize-8,arguments->structureOutput,arguments->structureOutputSize);
         native_adreno_metal_diag.ext_status=uint32_t(tunneled);
+        noteStatus(header[1],tunneled);
         return tunneled;
     }
     native_adreno_metal_diag.ext_selector=selector;
@@ -836,7 +860,18 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
     const IOReturn result=IOUserClient::externalMethod(selector,arguments,const_cast<IOExternalMethodDispatch *>(&table[selector-1]),
         target?target:this,reference);
     native_adreno_metal_diag.ext_status=uint32_t(result);
+    noteStatus(selector,result);
     return result;
+}
+/* G8b-1: the answer of one call into the per-connection status log (the selector is the real ABI method; tunnel calls carry it inside). */
+void AGXDeviceUserClient::noteStatus(uint32_t method,IOReturn status)
+{
+    /* Its own lock, not g.lock: g.lock is held across map waits, and every call passes here. */
+    if(!gStatusLock || !g.clock.now_us)return;
+    const uint32_t ms=uint32_t(g.clock.now_us(g.clock.cookie)/1000);
+    IOLockLock(gStatusLock);
+    nasl_note(&native_adreno_status_log,uint64_t(uintptr_t(this)),name_,method,uint32_t(status),ms);
+    IOLockUnlock(gStatusLock);
 }
 /* limit > 0 caps the connections ever granted: a plugin that crashes its host process on every launch (the process respawns and
  * loads it again) must not be able to keep a system process in a crash loop, so after the cap further opens are refused. */
@@ -1047,6 +1082,7 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
 {
     if(g.published || !vm || !submit || !ring || !clock || !clock->now_us)return kIOReturnBadArgument;
     g.lock=IOLockAlloc();
+    if(!gStatusLock)gStatusLock=IOLockAlloc();
     NativeAdrenoGpuPublished *service=new NativeAdrenoGpuPublished;
     if(!g.lock || !service || !service->init() || !service->attach(IOService::getPlatform())) {
         if(service)service->release();

@@ -68,6 +68,11 @@ extern "C" {volatile uint32_t native_adreno_unstick[15];}
 /* The stall snapshot and stage 3 (G7f-1c-a): [0] snapshots taken, [1] snapshots the board refused (a register outside its read list),
  * [2] the register of the last refusal, [3] bus drains the board refused (the first halt write never reached the bus). */
 extern "C" {volatile uint32_t native_adreno_snapshot[4];}
+/* G8b-1 (b0, PLAN-gpu-G8 §13.7): at each stall snapshot, the faulting address's buffer in the stalled job's address space: [0] snapshots that
+ * looked, [1] found (1) or not (0: no live mapping covers FAR: never mapped, or freed), [2..3] its handle low/high, [4..5] base low/high,
+ * [6] KiB, [7] owner context, [8] the VM's next handle (handles count up: a handle at or above the job's vm_next was mapped after submission),
+ * [9..10] the job's address space (pointer low/high, matched to a process by native_adreno_vm_owner, NativeAdrenoPublish.cpp). Reads only. */
+extern "C" {volatile uint32_t native_adreno_far_buffer[11];}
 /* The IBs of the last submissions: [slot] fence, iova low/high, bytes, then the first 28 dwords of the first IB (read as the kernel maps it). */
 extern "C" {volatile uint32_t native_adreno_ib_log[4][4+28];volatile uint32_t native_adreno_ib_log_count;}
 extern "C" volatile uint32_t native_adreno_table_switches[8];
@@ -410,6 +415,17 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
     native_adreno_snapshot[0]=native_adreno_snapshot[0]+1;
     (void)vm_->faultState(fault);
     for(uint32_t i=0;i<4;++i)native_adreno_stall_mem[i]=fault[i];
+    {   /* G8b-1 (b0) */
+        const Job *faulted=find(next);
+        const NativeAdrenoVm *in=faulted && faulted->vm?faulted->vm:vm_;
+        uint64_t handle=0,base=0,bytes=0;uint32_t owner=0;
+        const uint64_t far=(uint64_t)fault[2]<<32|fault[1];
+        const bool found=in->mappingAt(far,&handle,&base,&bytes,&owner);
+        volatile uint32_t *f=native_adreno_far_buffer;
+        f[0]=f[0]+1;f[1]=found?1:0;f[2]=(uint32_t)handle;f[3]=(uint32_t)(handle>>32);f[4]=(uint32_t)base;f[5]=(uint32_t)(base>>32);
+        f[6]=(uint32_t)(bytes>>10);f[7]=owner;f[8]=(uint32_t)in->nextHandle();
+        f[9]=(uint32_t)(uintptr_t)in;f[10]=(uint32_t)((uint64_t)(uintptr_t)in>>32);
+    }
     uint64_t ib=0;uint32_t size=0;
     /* The IBs are the stalled job's: read them through its address space (the kernel's maps none of a client's BOs). */
     const Job *job=find(next);

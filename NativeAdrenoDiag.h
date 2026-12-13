@@ -2,6 +2,7 @@
 #ifndef NATIVE_ADRENO_DIAG_H
 #define NATIVE_ADRENO_DIAG_H
 #include <stdint.h>
+#include "NativeAdrenoStatusLog.h"
 /* The records NativeAdrenoPublish.cpp keeps about the processes that reach the published service (opens, progress markers, report
  * lines), shared with a board probe that prints them. Plain counters and short strings; the driver is their only writer. */
 #if defined(__cplusplus)
@@ -31,6 +32,9 @@ extern volatile uint32_t native_adreno_open_log_count;
 extern struct NativeAdrenoClientRecord native_adreno_client_log[8];
 extern struct NativeAdrenoClientText native_adreno_client_text[8];
 extern volatile uint32_t native_adreno_mount_fail[4];
+extern struct NativeAdrenoStatusLog native_adreno_status_log;   /* G8b-1, NativeAdrenoStatusLog.h */
+extern volatile uint32_t native_adreno_far_buffer[11];           /* G8b-1 (b0), NativeAdrenoSubmit.cpp */
+const char *native_adreno_vm_owner(const void *vm);              /* G8b-1 (b0), NativeAdrenoPublish.cpp */
 #if defined(__cplusplus)
 }
 #endif
