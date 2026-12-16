@@ -34,7 +34,7 @@ extern struct NativeAdrenoClientText native_adreno_client_text[8];
 extern volatile uint32_t native_adreno_mount_fail[4];
 extern struct NativeAdrenoStatusLog native_adreno_status_log;   /* G8b-1, NativeAdrenoStatusLog.h */
 extern volatile uint32_t native_adreno_far_buffer[14];           /* G8b-1 (b0), NativeAdrenoSubmit.cpp */
-extern volatile uint64_t native_adreno_busy[13];                 /* G8b-3 (+[12] G8b-3b), NativeAdrenoSubmit.cpp */
+extern volatile uint64_t native_adreno_busy[16];                 /* G8b-3 (+[12..15] G8b-4), NativeAdrenoSubmit.cpp */
 const char *native_adreno_vm_owner(const void *vm);              /* G8b-1 (b0), NativeAdrenoPublish.cpp */
 #if defined(__cplusplus)
 }

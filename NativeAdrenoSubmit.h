@@ -4,6 +4,7 @@
 #include "NativeAdrenoRing.h"
 #include "NativeAdrenoVm.h"
 #include "NativeAdrenoBusy.h"
+#include "NativeAdrenoTurn.h"
 
 /* IBs of one submission: a whole frame, so the ring prologue (cache flush, idle wait, thread switch) runs once per frame. */
 enum : size_t {NativeAdrenoSubmitMaxBuffers=128};
@@ -80,7 +81,8 @@ class NativeAdrenoSubmit final {
     IOReturn useVm(NativeAdrenoVm *,const NativeAdrenoRingClock *);
     /* G8b-3 (NativeAdrenoBusy.h): busy instead of a timeout for a switch that could not wait, bounded; fairness for a waiting switch. */
     NativeAdrenoBusy busy_{};
-    IOReturn admit(NativeAdrenoVm *,const NativeAdrenoRingClock *);
+    /* G8b-4 (NativeAdrenoTurn.h): whose turn it is (quantum, the display first, no starvation); tag = the submitting process's name. */
+    IOReturn admit(NativeAdrenoVm *,const NativeAdrenoRingClock *,uint64_t tag,bool display);
     IOReturn busy(const NativeAdrenoRingClock *,unsigned kind);
     NativeAdrenoRing *ring_=nullptr;
     NativeAdrenoSubmitStats stats_{};

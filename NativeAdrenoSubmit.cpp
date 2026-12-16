@@ -78,8 +78,17 @@ extern "C" {volatile uint32_t native_adreno_far_buffer[14];}   /* G8b-2: [11] FS
  * room, [2] yielded to a process waiting for its switch, [3] real errors after NATIVE_ADRENO_BUSY_HANG_US without GPU progress, [4] real
  * errors after NATIVE_ADRENO_STARVE_US waiting for a switch, [5] busy streaks a submit ended, [6] the longest such streak (us), [7..9] the
  * last real error: uptime ms, completed fence, last submitted fence, [10] the kind of that error (3 hang, 4 starved), [11] busy answers in
- * the streak running now (0 none), [12] G8b-3b: render-server submits let through instead of yielding. Reads only. */
-extern "C" {volatile uint64_t native_adreno_busy[13];}
+ * the streak running now (0 none). G8b-4 (NativeAdrenoTurn.h): [12] waited for its turn (another waiter next, or the owner's quantum
+ * runs; no drain), [13] the display's switch chosen before an older waiter, [14] the owner's submits within its quantum while others
+ * waited, [15] no waiter slot. Reads only. */
+extern "C" {volatile uint64_t native_adreno_busy[16];}
+/* G8b-4: the turns (NativeAdrenoTurn.h; one GPU, one table), the switch cost per process (60 s row, AmethystGpuLive.cpp), the switch being
+ * drained now ([0] process tag, 0 none; [1] since, driver ms), and the last 16 submissions ([i][0] fence, [1] process tag, [2] driver ms;
+ * native_adreno_recent_count counts them all). Snapshots at an overdue swap and at -816: native_adreno_turn_snapshot. */
+extern "C" {struct NativeAdrenoTurn native_adreno_turn;struct NativeAdrenoTurnCost native_adreno_turn_costs[NAT_COSTS];
+            volatile uint64_t native_adreno_drain[2];volatile uint64_t native_adreno_recent[16][3];volatile uint32_t native_adreno_recent_count;}
+extern "C" uint64_t (*native_adreno_vm_now_us)(void);
+extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired);
 extern "C" void proc_selfname(char *,int);
 /* The IBs of the last submissions: [slot] fence, iova low/high, bytes, then the first 28 dwords of the first IB (read as the kernel maps it). */
 extern "C" {volatile uint32_t native_adreno_ib_log[4][4+28];volatile uint32_t native_adreno_ib_log_count;}
@@ -135,22 +144,29 @@ IOReturn NativeAdrenoSubmit::useVm(NativeAdrenoVm *vm,const NativeAdrenoRingCloc
     native_adreno_table_switches[1]=native_adreno_table_switches[1]+1;
     table_vm_=vm;return kIOReturnSuccess;
 }
-/* G8b-3 (NativeAdrenoBusy.h): a user submit's way onto the table. Kernel submits (no clock) and the ring-switching mode keep useVm as it was. */
-IOReturn NativeAdrenoSubmit::admit(NativeAdrenoVm *vm,const NativeAdrenoRingClock *clock)
+/* G8b-3 (NativeAdrenoBusy.h): a user submit's way onto the table. Kernel submits (no clock) and the ring-switching mode keep useVm as it was.
+ * G8b-4 (NativeAdrenoTurn.h): turns instead of G8b-3's reservation: the owner keeps the GPU NAT_QUANTUM_US, the display's switch is chosen
+ * first, a waiter of NAT_FAIR_US before it; only the chosen waiter drains the GPU; 5 s waiting in total is a real error (starved). */
+IOReturn NativeAdrenoSubmit::admit(NativeAdrenoVm *vm,const NativeAdrenoRingClock *clock,uint64_t tag,bool display)
 {
     if(table_mode_!=1 || !clock || !clock->now_us)return useVm(vm,clock);
     const uint64_t now=clock->now_us(clock->cookie);
-    char who[20]={};proc_selfname(who,sizeof who);   /* G8b-3b: the render server's submits never yield */
-    const int admitted=native_adreno_admit(&busy_,vm,table_vm_,now,!strncmp(who,"backboardd",sizeof who));
-    if(admitted==NATIVE_ADRENO_ADMIT_GO_EXEMPT) {native_adreno_busy[12]=native_adreno_busy[12]+1;return kIOReturnSuccess;}
-    if(admitted==NATIVE_ADRENO_ADMIT_GO)return kIOReturnSuccess;
-    if(admitted==NATIVE_ADRENO_ADMIT_YIELD)return busy(clock,2);
+    volatile uint64_t *b=native_adreno_busy;
+    NativeAdrenoTurn *t=&native_adreno_turn;
+    const int turn=nat_admit(t,vm,table_vm_,tag,display,!outstanding(),now);
+    if(turn==NAT_GO) {if(vm==table_vm_ && nat_next(t,now)>=0)b[14]=b[14]+1;return kIOReturnSuccess;}
+    if(turn==NAT_YIELD)return busy(clock,2);
+    if(turn==NAT_WAIT)return busy(clock,12);
+    if(turn==NAT_FULL)return busy(clock,15);
+    if(display && nat_jumped(t,vm))b[13]=b[13]+1;
+    native_adreno_drain[1]=now/1000;native_adreno_drain[0]=tag;
     const IOReturn status=useVm(vm,clock);
-    if(!status) {native_adreno_switch_done(&busy_,vm);return kIOReturnSuccess;}
+    const uint64_t after=clock->now_us(clock->cookie);
+    native_adreno_drain[0]=0;
+    if(!status) {nat_cost_switch(native_adreno_turn_costs,tag,nat_switched(t,vm,tag,after-now,after));return kIOReturnSuccess;}
     if(status!=kIOReturnTimeout)return status;
-    if(native_adreno_switch_refused(&busy_,vm,now)) {
-        volatile uint64_t *b=native_adreno_busy;
-        b[4]=b[4]+1;b[7]=now/1000;b[8]=ring_->currentFence();b[9]=ring_->lastSubmitted();b[10]=4;b[11]=0;
+    if(nat_tried(t,vm,after-now,after)) {
+        b[4]=b[4]+1;b[7]=after/1000;b[8]=ring_->currentFence();b[9]=ring_->lastSubmitted();b[10]=4;b[11]=0;
         busy_.active=0;
         return kIOReturnTimeout;   /* starved: a real error */
     }
@@ -160,7 +176,7 @@ IOReturn NativeAdrenoSubmit::admit(NativeAdrenoVm *vm,const NativeAdrenoRingCloc
 IOReturn NativeAdrenoSubmit::busy(const NativeAdrenoRingClock *clock,unsigned kind)
 {
     volatile uint64_t *b=native_adreno_busy;
-    if(kind<3)b[kind]=b[kind]+1;
+    if(kind<3 || (kind>=12 && kind<16))b[kind]=b[kind]+1;
     if(!clock || !clock->now_us)return kIOReturnBusy;   /* a kernel submit: no clock, no bound (as before G8b-3) */
     const uint64_t now=clock->now_us(clock->cookie);
     if(native_adreno_busy_step(&busy_,ring_->currentFence(),now)==NATIVE_ADRENO_BUSY) {b[11]=b[11]+1;return kIOReturnBusy;}
@@ -172,6 +188,7 @@ IOReturn NativeAdrenoSubmit::forgetVm(NativeAdrenoVm *vm,const NativeAdrenoRingC
     if(!attached_ || poisoned_)return kIOReturnNotReady;
     if(!vm || vm==vm_)return kIOReturnBadArgument;
     native_adreno_switch_done(&busy_,vm);   /* G8b-3: a gone address space holds no reservation */
+    nat_gone(&native_adreno_turn,vm);   /* G8b-4: nor a turn */
     IOReturn status=waitAll(clock,timeout_us);
     if(status)return status;
     if(table_vm_!=vm && !(table_mode_==2 && ring_->table()==vm->ttbr0()))return kIOReturnSuccess;
@@ -338,7 +355,9 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         for(unsigned i=0;i<28;++i)native_adreno_ib_log[slot][4+i]=head[i];
         native_adreno_ib_log_count=native_adreno_ib_log_count+1;
     }
-    status=admit(vm,clock);   /* G8b-3: busy instead of a timeout when the switch cannot wait (NativeAdrenoBusy.h) */
+    char who[20]={};proc_selfname(who,sizeof who);   /* G8b-4: the process, for its turn and the switch cost */
+    const uint64_t tag=nat_tag(who);
+    status=admit(vm,clock,tag,!strncmp(who,"backboardd",sizeof who));   /* G8b-3: busy instead of a timeout when the switch cannot wait */
     if(status) {
         for(size_t i=0;i<handle_count;++i) {vm_->retireJobAfterCompletion(handles[i]);++stats_.references_retired;}
         return status;
@@ -369,6 +388,13 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         const uint64_t streak=native_adreno_busy_end(&busy_,clock->now_us(clock->cookie));
         if(streak) {native_adreno_busy[5]=native_adreno_busy[5]+1;if(streak>native_adreno_busy[6])native_adreno_busy[6]=streak;}
         native_adreno_busy[11]=0;
+    }
+    {   /* G8b-4: the queue as the snapshots see it, and the submits per process */
+        const uint64_t ms=clock && clock->now_us?clock->now_us(clock->cookie)/1000:0;
+        const uint32_t slot=native_adreno_recent_count&15;
+        native_adreno_recent[slot][0]=value;native_adreno_recent[slot][1]=tag;native_adreno_recent[slot][2]=ms;
+        native_adreno_recent_count=native_adreno_recent_count+1;
+        nat_cost_submit(native_adreno_turn_costs,tag,ms);
     }
     return kIOReturnSuccess;
 }
@@ -643,4 +669,52 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
     }
     ++stats_.restarts;
     return kIOReturnSuccess;
+}
+/* G8b-4: what the GPU's turns look like now, for the overdue-swap row (NativeGOPPresenter.cpp) and -816 (AmethystGpuLive.cpp). part 0: the
+ * owner, the drain running, the waiters, the display's last submit, the fences; part 1: the jobs of the last 16 submissions not done yet
+ * (oldest first: whose work the GPU runs before a newer one). Read without the driver's lock: a log line, values may be a moment apart. */
+static void nat_name(char out[9],uint64_t tag) {memcpy(out,&tag,8);out[8]=0;if(!out[0])strlcpy(out,"-",9);}
+extern "C" int native_adreno_turn_snapshot(char *out,unsigned size,unsigned part)
+{
+    if(!out || !size)return 0;
+    const uint64_t now_ms=native_adreno_vm_now_us?native_adreno_vm_now_us()/1000:0;
+    uint32_t submitted=0,retired=0;const bool known=native_adreno_fences(&submitted,&retired);
+    const NativeAdrenoTurn *t=&native_adreno_turn;
+    char name[9];int n=0;
+    if(!part) {
+        nat_name(name,t->owner_tag);
+        n=snprintf(out,size,"turn: owner %s for %llu ms; ",t->owner?name:"kernel",t->owner_since_us?(unsigned long long)(now_ms-t->owner_since_us/1000):0ull);
+        const uint64_t draining=native_adreno_drain[0];
+        if(draining) {nat_name(name,draining);n+=snprintf(out+n,n<(int)size?size-n:0,"draining for %s %llu ms; ",name,(unsigned long long)(now_ms-native_adreno_drain[1]));}
+        else n+=snprintf(out+n,n<(int)size?size-n:0,"no drain; ");
+        unsigned waiting=0;
+        for(unsigned i=0;i<NAT_WAITERS;++i) {
+            const NativeAdrenoWaiter &w=t->w[i];
+            if(!w.vm)continue;
+            nat_name(name,w.tag);
+            n+=snprintf(out+n,n<(int)size?size-n:0,"%s%s%s waits %llu ms (drained %llu ms)",waiting?", ":"waiting ",name,w.display?"[display]":"",
+                        (unsigned long long)(now_ms-w.since_us/1000),(unsigned long long)(w.waited_us/1000));
+            ++waiting;
+        }
+        if(!waiting)n+=snprintf(out+n,n<(int)size?size-n:0,"no waiter");
+        const uint64_t display=nat_tag("backboardd");
+        for(unsigned i=0;i<NAT_COSTS;++i)
+            if(native_adreno_turn_costs[i].tag==display)
+                n+=snprintf(out+n,n<(int)size?size-n:0,"; backboardd's last submit %llu ms ago",(unsigned long long)(now_ms-native_adreno_turn_costs[i].last_submit_ms));
+        n+=snprintf(out+n,n<(int)size?size-n:0,"; fences submitted %u retired %u%s",submitted,retired,known?"":" (unknown)");
+        return n;
+    }
+    const uint32_t count=native_adreno_recent_count;
+    unsigned pending=0;
+    n=snprintf(out,size,"queue: not done of the last %u submits:",count<16?count:16u);
+    for(uint32_t k=count<16?0:count-16;k<count;++k) {
+        const volatile uint64_t *r=native_adreno_recent[k&15];
+        const uint32_t fence=(uint32_t)r[0];
+        if(!known || (int32_t)(fence-retired)<=0)continue;
+        nat_name(name,r[1]);
+        n+=snprintf(out+n,n<(int)size?size-n:0," %u %s %llu ms",fence,name,(unsigned long long)(now_ms-r[2]));
+        ++pending;
+    }
+    if(!pending)n+=snprintf(out+n,n<(int)size?size-n:0," none");
+    return n;
 }
