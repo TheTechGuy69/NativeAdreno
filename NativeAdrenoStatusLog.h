@@ -8,11 +8,13 @@
  * G8b-2 (amethyst §13.8, the G8b-1 freeze: backboardd stopped calling, and nothing said which call it made last): every connection gets a row
  * at its first call, with the time of its latest call. A row is keyed by the connection object: a later connection at a freed one's
  * address continues its row.
+ * G8b-3 (amethyst §13.11): kIOReturnBusy (submit: wait and submit again) is counted apart too, with its time: a busy answer is not an error.
  * Plain C, no locking (the caller holds whatever serialises its calls; a torn read only affects a log row). Diagnostic only: nothing reads it
  * back into the driver. Host-tested by UniXNU-amethyst scripts/log/check-g8b-status.c. */
 #include <stdint.h>
 #define NASL_ROWS 32u
 #define NASL_TIMEOUT 0xe00002d6u   /* kIOReturnTimeout */
+#define NASL_BUSY 0xe00002d5u      /* kIOReturnBusy (G8b-3) */
 struct NativeAdrenoStatusRow {
     uint64_t key;                  /* the connection object (0 = free row) */
     char name[20];                 /* its process */
@@ -21,6 +23,7 @@ struct NativeAdrenoStatusRow {
     uint32_t errors, timeouts, last_timeout_ms, calls;
     uint32_t last_call_ms, last_timeout_selector;     /* G8b-2: the latest call of any kind; the selector of the latest timeout */
     uint32_t printed;              /* errors + timeouts when this row was last printed (the printer's own field) */
+    uint32_t busy, last_busy_ms;   /* G8b-3: busy answers, the latest one's time */
 };
 struct NativeAdrenoStatusLog {
     struct NativeAdrenoStatusRow rows[NASL_ROWS];
@@ -47,6 +50,7 @@ static inline void nasl_note(struct NativeAdrenoStatusLog *l, uint64_t key, cons
     if (!status) return;
     ++l->seq;
     if (status == NASL_TIMEOUT) {++r->timeouts; r->last_timeout_ms = now_ms; r->last_timeout_selector = selector; return;}
+    if (status == NASL_BUSY) {++r->busy; r->last_busy_ms = now_ms; return;}
     ++r->errors;
     if (!r->first_status) {r->first_selector = selector; r->first_status = status; r->first_ms = now_ms;}
     r->last_selector = selector; r->last_status = status; r->last_ms = now_ms;

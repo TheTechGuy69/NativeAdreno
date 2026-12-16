@@ -3,6 +3,7 @@
 #define NATIVE_ADRENO_SUBMIT_H
 #include "NativeAdrenoRing.h"
 #include "NativeAdrenoVm.h"
+#include "NativeAdrenoBusy.h"
 
 /* IBs of one submission: a whole frame, so the ring prologue (cache flush, idle wait, thread switch) runs once per frame. */
 enum : size_t {NativeAdrenoSubmitMaxBuffers=128};
@@ -77,6 +78,10 @@ class NativeAdrenoSubmit final {
     void *table_cookie_=nullptr;
     IOReturn (*write_table_)(void *,uint64_t ttbr0)=nullptr;
     IOReturn useVm(NativeAdrenoVm *,const NativeAdrenoRingClock *);
+    /* G8b-3 (NativeAdrenoBusy.h): busy instead of a timeout for a switch that could not wait, bounded; fairness for a waiting switch. */
+    NativeAdrenoBusy busy_{};
+    IOReturn admit(NativeAdrenoVm *,const NativeAdrenoRingClock *);
+    IOReturn busy(const NativeAdrenoRingClock *,unsigned kind);
     NativeAdrenoRing *ring_=nullptr;
     NativeAdrenoSubmitStats stats_{};
     void noteStall(uint32_t observed,const NativeAdrenoRingClock *clock);   /* the CP's state for a fence that stopped advancing (native_adreno_stall) */

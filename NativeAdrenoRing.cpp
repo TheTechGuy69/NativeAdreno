@@ -408,6 +408,12 @@ IOReturn NativeAdrenoRing::submit(const uint32_t *words,size_t word_count,uint32
 {
     return submitWords(words,word_count,fence,false);
 }
+uint32_t NativeAdrenoRing::currentFence()
+{
+    if(!attached_ || poisoned_ || !fence_ || cache_.acquire(cache_.cookie,fence_,fence_bytes_))return completed_;
+    const uint32_t value=fence_[1];
+    return value>seqno_?completed_:value;
+}
 IOReturn NativeAdrenoRing::submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence)
 {
     return submitWords(words,word_count,fence,true);

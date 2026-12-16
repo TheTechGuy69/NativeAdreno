@@ -162,6 +162,8 @@ public:
     uint32_t outstanding() const {return seqno_-completed_;}
     uint32_t lastSubmitted() const {return seqno_;}      /* the newest fence number handed out */
     uint32_t completedFence() const {return completed_;}
+    /* G8b-3: the CP's fence word now (completedFence() moves only when a wait sees its fence pass); completedFence() when it cannot be read. */
+    uint32_t currentFence();
     uint32_t submissions() const {return submissions_;}
     uint32_t readPointer() const {return rptr_shadow_;}
 };

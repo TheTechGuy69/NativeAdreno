@@ -73,6 +73,12 @@ extern "C" {volatile uint32_t native_adreno_snapshot[4];}
  * [6] KiB, [7] owner context, [8] the VM's next handle (handles count up: a handle at or above the job's vm_next was mapped after submission),
  * [9..10] the job's address space (pointer low/high, matched to a process by native_adreno_vm_owner, NativeAdrenoPublish.cpp). Reads only. */
 extern "C" {volatile uint32_t native_adreno_far_buffer[14];}   /* G8b-2: [11] FSR, [12..13] FAR low/high of that snapshot (no fault: FSR 0) */
+/* G8b-3 (NativeAdrenoBusy.h): submits answered busy instead of failing. [0] the table switch could not wait the GPU idle, [1] the ring had no
+ * room, [2] yielded to a process waiting for its switch, [3] real errors after NATIVE_ADRENO_BUSY_HANG_US without GPU progress, [4] real
+ * errors after NATIVE_ADRENO_STARVE_US waiting for a switch, [5] busy streaks a submit ended, [6] the longest such streak (us), [7..9] the
+ * last real error: uptime ms, completed fence, last submitted fence, [10] the kind of that error (3 hang, 4 starved), [11] busy answers in
+ * the streak running now (0 none). Reads only. */
+extern "C" {volatile uint64_t native_adreno_busy[12];}
 /* The IBs of the last submissions: [slot] fence, iova low/high, bytes, then the first 28 dwords of the first IB (read as the kernel maps it). */
 extern "C" {volatile uint32_t native_adreno_ib_log[4][4+28];volatile uint32_t native_adreno_ib_log_count;}
 extern "C" volatile uint32_t native_adreno_table_switches[8];
@@ -127,10 +133,41 @@ IOReturn NativeAdrenoSubmit::useVm(NativeAdrenoVm *vm,const NativeAdrenoRingCloc
     native_adreno_table_switches[1]=native_adreno_table_switches[1]+1;
     table_vm_=vm;return kIOReturnSuccess;
 }
+/* G8b-3 (NativeAdrenoBusy.h): a user submit's way onto the table. Kernel submits (no clock) and the ring-switching mode keep useVm as it was. */
+IOReturn NativeAdrenoSubmit::admit(NativeAdrenoVm *vm,const NativeAdrenoRingClock *clock)
+{
+    if(table_mode_!=1 || !clock || !clock->now_us)return useVm(vm,clock);
+    const uint64_t now=clock->now_us(clock->cookie);
+    const int admitted=native_adreno_admit(&busy_,vm,table_vm_,now);
+    if(admitted==NATIVE_ADRENO_ADMIT_GO)return kIOReturnSuccess;
+    if(admitted==NATIVE_ADRENO_ADMIT_YIELD)return busy(clock,2);
+    const IOReturn status=useVm(vm,clock);
+    if(!status) {native_adreno_switch_done(&busy_,vm);return kIOReturnSuccess;}
+    if(status!=kIOReturnTimeout)return status;
+    if(native_adreno_switch_refused(&busy_,vm,now)) {
+        volatile uint64_t *b=native_adreno_busy;
+        b[4]=b[4]+1;b[7]=now/1000;b[8]=ring_->currentFence();b[9]=ring_->lastSubmitted();b[10]=4;b[11]=0;
+        busy_.active=0;
+        return kIOReturnTimeout;   /* starved: a real error */
+    }
+    return busy(clock,0);
+}
+/* One busy answer of kind k (native_adreno_busy[k]); after NATIVE_ADRENO_BUSY_HANG_US without GPU progress a real error instead. */
+IOReturn NativeAdrenoSubmit::busy(const NativeAdrenoRingClock *clock,unsigned kind)
+{
+    volatile uint64_t *b=native_adreno_busy;
+    if(kind<3)b[kind]=b[kind]+1;
+    if(!clock || !clock->now_us)return kIOReturnBusy;   /* a kernel submit: no clock, no bound (as before G8b-3) */
+    const uint64_t now=clock->now_us(clock->cookie);
+    if(native_adreno_busy_step(&busy_,ring_->currentFence(),now)==NATIVE_ADRENO_BUSY) {b[11]=b[11]+1;return kIOReturnBusy;}
+    b[3]=b[3]+1;b[7]=now/1000;b[8]=ring_->currentFence();b[9]=ring_->lastSubmitted();b[10]=3;b[11]=0;
+    return kIOReturnTimeout;   /* no GPU progress for the bound: a real hang, a real error */
+}
 IOReturn NativeAdrenoSubmit::forgetVm(NativeAdrenoVm *vm,const NativeAdrenoRingClock *clock,uint32_t timeout_us)
 {
     if(!attached_ || poisoned_)return kIOReturnNotReady;
     if(!vm || vm==vm_)return kIOReturnBadArgument;
+    native_adreno_switch_done(&busy_,vm);   /* G8b-3: a gone address space holds no reservation */
     IOReturn status=waitAll(clock,timeout_us);
     if(status)return status;
     if(table_vm_!=vm && !(table_mode_==2 && ring_->table()==vm->ttbr0()))return kIOReturnSuccess;
@@ -297,7 +334,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         for(unsigned i=0;i<28;++i)native_adreno_ib_log[slot][4+i]=head[i];
         native_adreno_ib_log_count=native_adreno_ib_log_count+1;
     }
-    status=useVm(vm,clock);
+    status=admit(vm,clock);   /* G8b-3: busy instead of a timeout when the switch cannot wait (NativeAdrenoBusy.h) */
     if(status) {
         for(size_t i=0;i<handle_count;++i) {vm_->retireJobAfterCompletion(handles[i]);++stats_.references_retired;}
         return status;
@@ -313,8 +350,8 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
             return poison();
         }
         while(handle_count) {vm_->retireJobAfterCompletion(handles[--handle_count]);++stats_.references_retired;}
-        /* No room in the ring yet: the caller waits for an earlier job and submits again. */
-        return status==kIOReturnNoResources?kIOReturnBusy:status;
+        /* No room in the ring yet: the caller waits for an earlier job and submits again (G8b-3: bounded, NativeAdrenoBusy.h). */
+        return status==kIOReturnNoResources?busy(clock,1):status;
     }
     for(size_t i=0;i<handle_count;++i)job->handles[i]=handles[i];
     job->count=handle_count;job->fence=value;job->queue=queue;job->active=true;job->vm_next=vm_->nextHandle();job->vm=vm;
@@ -324,6 +361,11 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     {static uint32_t power_turn;if(!(power_turn++&63))powerProbe(0);}
     if(outstanding()>stats_.peak_jobs)stats_.peak_jobs=outstanding();
     *fence=value;
+    if(clock && clock->now_us) {   /* G8b-3: a busy streak ends with this submit */
+        const uint64_t streak=native_adreno_busy_end(&busy_,clock->now_us(clock->cookie));
+        if(streak) {native_adreno_busy[5]=native_adreno_busy[5]+1;if(streak>native_adreno_busy[6])native_adreno_busy[6]=streak;}
+        native_adreno_busy[11]=0;
+    }
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoSubmit::observeFence(uint32_t fence,const NativeAdrenoRingClock *clock,
