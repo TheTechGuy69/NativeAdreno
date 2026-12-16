@@ -88,7 +88,7 @@ extern "C" {volatile uint64_t native_adreno_busy[16];}
 extern "C" {struct NativeAdrenoTurn native_adreno_turn;struct NativeAdrenoTurnCost native_adreno_turn_costs[NAT_COSTS];
             volatile uint64_t native_adreno_drain[2];volatile uint64_t native_adreno_recent[16][3];volatile uint32_t native_adreno_recent_count;}
 extern "C" uint64_t (*native_adreno_vm_now_us)(void);
-extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired);
+extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired) __attribute__((weak));   /* NativeAdrenoPublish.cpp (absent from host harnesses) */
 extern "C" void proc_selfname(char *,int);
 /* The IBs of the last submissions: [slot] fence, iova low/high, bytes, then the first 28 dwords of the first IB (read as the kernel maps it). */
 extern "C" {volatile uint32_t native_adreno_ib_log[4][4+28];volatile uint32_t native_adreno_ib_log_count;}
@@ -678,7 +678,7 @@ extern "C" int native_adreno_turn_snapshot(char *out,unsigned size,unsigned part
 {
     if(!out || !size)return 0;
     const uint64_t now_ms=native_adreno_vm_now_us?native_adreno_vm_now_us()/1000:0;
-    uint32_t submitted=0,retired=0;const bool known=native_adreno_fences(&submitted,&retired);
+    uint32_t submitted=0,retired=0;const bool known=&native_adreno_fences && native_adreno_fences(&submitted,&retired);
     const NativeAdrenoTurn *t=&native_adreno_turn;
     char name[9];int n=0;
     if(!part) {
