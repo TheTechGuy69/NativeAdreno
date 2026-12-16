@@ -39,12 +39,14 @@ static inline uint64_t native_adreno_busy_end(struct NativeAdrenoBusy *b, uint64
     b->active = 0;
     return now_us - b->since_us;
 }
-enum {NATIVE_ADRENO_ADMIT_GO = 0, NATIVE_ADRENO_ADMIT_YIELD = 1, NATIVE_ADRENO_ADMIT_SWITCH = 2};
+enum {NATIVE_ADRENO_ADMIT_GO = 0, NATIVE_ADRENO_ADMIT_YIELD = 1, NATIVE_ADRENO_ADMIT_SWITCH = 2, NATIVE_ADRENO_ADMIT_GO_EXEMPT = 3};
 /* Before a user submit: vm its address space, current the one the table holds. GO: submit on the current table; YIELD: another process waits
- * for its switch (answer busy); SWITCH: wait for the GPU and switch (NativeAdrenoSubmit::useVm). */
-static inline int native_adreno_admit(const struct NativeAdrenoBusy *b, const void *vm, const void *current, uint64_t now_us) {
+ * for its switch (answer busy); SWITCH: wait for the GPU and switch (NativeAdrenoSubmit::useVm). G8b-3b: display = the submit is the
+ * render server's (backboardd: the frame on screen); it never yields (G8b-3 boot 2: one display copy never completed, -803). */
+static inline int native_adreno_admit(const struct NativeAdrenoBusy *b, const void *vm, const void *current, uint64_t now_us, int display) {
     if (vm != current) return NATIVE_ADRENO_ADMIT_SWITCH;
-    if (b->switch_for && b->switch_for != vm && now_us - b->switch_seen_us < NATIVE_ADRENO_SWITCH_HOLD_US) return NATIVE_ADRENO_ADMIT_YIELD;
+    if (b->switch_for && b->switch_for != vm && now_us - b->switch_seen_us < NATIVE_ADRENO_SWITCH_HOLD_US)
+        return display ? NATIVE_ADRENO_ADMIT_GO_EXEMPT : NATIVE_ADRENO_ADMIT_YIELD;
     return NATIVE_ADRENO_ADMIT_GO;
 }
 /* The switch for vm could not wait the GPU idle: it holds the reservation from now. 1 when vm has waited NATIVE_ADRENO_STARVE_US in total

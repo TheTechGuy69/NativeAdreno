@@ -2,6 +2,7 @@
 #include "NativeAdrenoSubmit.h"
 #include "AdrenoPM4.h"
 #include <IOKit/IOLib.h>
+#include <string.h>
 
 /* CP_INDIRECT_BUFFER is opcode 0x3f with a 3-word payload: 64-bit GPU address
  * and IB_SIZE in dwords (bits 0..19), exactly as the pinned adreno_pm4.xml
@@ -77,8 +78,9 @@ extern "C" {volatile uint32_t native_adreno_far_buffer[14];}   /* G8b-2: [11] FS
  * room, [2] yielded to a process waiting for its switch, [3] real errors after NATIVE_ADRENO_BUSY_HANG_US without GPU progress, [4] real
  * errors after NATIVE_ADRENO_STARVE_US waiting for a switch, [5] busy streaks a submit ended, [6] the longest such streak (us), [7..9] the
  * last real error: uptime ms, completed fence, last submitted fence, [10] the kind of that error (3 hang, 4 starved), [11] busy answers in
- * the streak running now (0 none). Reads only. */
-extern "C" {volatile uint64_t native_adreno_busy[12];}
+ * the streak running now (0 none), [12] G8b-3b: render-server submits let through instead of yielding. Reads only. */
+extern "C" {volatile uint64_t native_adreno_busy[13];}
+extern "C" void proc_selfname(char *,int);
 /* The IBs of the last submissions: [slot] fence, iova low/high, bytes, then the first 28 dwords of the first IB (read as the kernel maps it). */
 extern "C" {volatile uint32_t native_adreno_ib_log[4][4+28];volatile uint32_t native_adreno_ib_log_count;}
 extern "C" volatile uint32_t native_adreno_table_switches[8];
@@ -138,7 +140,9 @@ IOReturn NativeAdrenoSubmit::admit(NativeAdrenoVm *vm,const NativeAdrenoRingCloc
 {
     if(table_mode_!=1 || !clock || !clock->now_us)return useVm(vm,clock);
     const uint64_t now=clock->now_us(clock->cookie);
-    const int admitted=native_adreno_admit(&busy_,vm,table_vm_,now);
+    char who[20]={};proc_selfname(who,sizeof who);   /* G8b-3b: the render server's submits never yield */
+    const int admitted=native_adreno_admit(&busy_,vm,table_vm_,now,!strncmp(who,"backboardd",sizeof who));
+    if(admitted==NATIVE_ADRENO_ADMIT_GO_EXEMPT) {native_adreno_busy[12]=native_adreno_busy[12]+1;return kIOReturnSuccess;}
     if(admitted==NATIVE_ADRENO_ADMIT_GO)return kIOReturnSuccess;
     if(admitted==NATIVE_ADRENO_ADMIT_YIELD)return busy(clock,2);
     const IOReturn status=useVm(vm,clock);
