@@ -15,6 +15,7 @@
 #define NASL_ROWS 32u
 #define NASL_TIMEOUT 0xe00002d6u   /* kIOReturnTimeout */
 #define NASL_BUSY 0xe00002d5u      /* kIOReturnBusy (G8b-3) */
+#define NASL_BUSY_METHODS 4u      /* G8b-5 */
 struct NativeAdrenoStatusRow {
     uint64_t key;                  /* the connection object (0 = free row) */
     char name[20];                 /* its process */
@@ -24,6 +25,10 @@ struct NativeAdrenoStatusRow {
     uint32_t last_call_ms, last_timeout_selector;     /* G8b-2: the latest call of any kind; the selector of the latest timeout */
     uint32_t printed;              /* errors + timeouts when this row was last printed (the printer's own field) */
     uint32_t busy, last_busy_ms;   /* G8b-3: busy answers, the latest one's time */
+    /* G8b-5 (amethyst §13.17): the method of the latest call, and busy answers by method (the NASL_BUSY_METHODS methods with the most; a new
+     * method replaces the one with the fewest, its count starting at 1). G8b-4: SpringBoard's 2246 busy answers came from no submit. */
+    uint32_t last_call_selector;
+    uint32_t busy_selector[NASL_BUSY_METHODS], busy_count[NASL_BUSY_METHODS], busy_ms[NASL_BUSY_METHODS];
 };
 struct NativeAdrenoStatusLog {
     struct NativeAdrenoStatusRow rows[NASL_ROWS];
@@ -47,10 +52,21 @@ static inline void nasl_note(struct NativeAdrenoStatusLog *l, uint64_t key, cons
     if (!r) return;
     ++r->calls;
     r->last_call_ms = now_ms;
+    r->last_call_selector = selector;
     if (!status) return;
     ++l->seq;
     if (status == NASL_TIMEOUT) {++r->timeouts; r->last_timeout_ms = now_ms; r->last_timeout_selector = selector; return;}
-    if (status == NASL_BUSY) {++r->busy; r->last_busy_ms = now_ms; return;}
+    if (status == NASL_BUSY) {
+        ++r->busy; r->last_busy_ms = now_ms;
+        unsigned k = 0;
+        for (unsigned i = 0; i < NASL_BUSY_METHODS; ++i) {
+            if (r->busy_count[i] && r->busy_selector[i] == selector) {k = i; break;}
+            if (r->busy_count[i] < r->busy_count[k]) k = i;
+        }
+        if (!r->busy_count[k] || r->busy_selector[k] != selector) {r->busy_selector[k] = selector; r->busy_count[k] = 0;}
+        ++r->busy_count[k]; r->busy_ms[k] = now_ms;
+        return;
+    }
     ++r->errors;
     if (!r->first_status) {r->first_selector = selector; r->first_status = status; r->first_ms = now_ms;}
     r->last_selector = selector; r->last_status = status; r->last_ms = now_ms;

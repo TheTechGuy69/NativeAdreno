@@ -89,6 +89,7 @@ extern "C" {struct NativeAdrenoTurn native_adreno_turn;struct NativeAdrenoTurnCo
             volatile uint64_t native_adreno_drain[2];volatile uint64_t native_adreno_recent[16][3];volatile uint32_t native_adreno_recent_count;}
 extern "C" uint64_t (*native_adreno_vm_now_us)(void);
 extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired) __attribute__((weak));   /* NativeAdrenoPublish.cpp (absent from host harnesses) */
+extern "C" bool native_adreno_fences_detail(uint32_t *submitted,uint32_t *retired,uint32_t *detail) __attribute__((weak));   /* G8b-5 */
 extern "C" void proc_selfname(char *,int);
 /* The IBs of the last submissions: [slot] fence, iova low/high, bytes, then the first 28 dwords of the first IB (read as the kernel maps it). */
 extern "C" {volatile uint32_t native_adreno_ib_log[4][4+28];volatile uint32_t native_adreno_ib_log_count;}
@@ -678,7 +679,10 @@ extern "C" int native_adreno_turn_snapshot(char *out,unsigned size,unsigned part
 {
     if(!out || !size)return 0;
     const uint64_t now_ms=native_adreno_vm_now_us?native_adreno_vm_now_us()/1000:0;
-    uint32_t submitted=0,retired=0;const bool known=&native_adreno_fences && native_adreno_fences(&submitted,&retired);
+    /* G8b-5: G8b-4's overdue rows said "(unknown)": the fence read never waits, and the driver's lock was held. Try for up to 20 ms (the
+     * callers are the presenter's timer call and the watcher thread: both may sleep), then say the lock was held. */
+    uint32_t submitted=0,retired=0,detail[3]={};bool known=false;unsigned tries=0;
+    while(&native_adreno_fences_detail && !(known=native_adreno_fences_detail(&submitted,&retired,detail)) && detail[2]==1 && tries<20) {IOSleep(1);++tries;}
     const NativeAdrenoTurn *t=&native_adreno_turn;
     char name[9];int n=0;
     if(!part) {
@@ -701,7 +705,9 @@ extern "C" int native_adreno_turn_snapshot(char *out,unsigned size,unsigned part
         for(unsigned i=0;i<NAT_COSTS;++i)
             if(native_adreno_turn_costs[i].tag==display)
                 n+=snprintf(out+n,n<(int)size?size-n:0,"; backboardd's last submit %llu ms ago",(unsigned long long)(now_ms-native_adreno_turn_costs[i].last_submit_ms));
-        n+=snprintf(out+n,n<(int)size?size-n:0,"; fences submitted %u retired %u%s",submitted,retired,known?"":" (unknown)");
+        n+=snprintf(out+n,n<(int)size?size-n:0,"; fences submitted %u retired %u%s",submitted,retired,
+                    known?"":detail[2]==1?" (unknown: the driver lock held 20 ms)":" (unknown)");
+        if(known && tries)n+=snprintf(out+n,n<(int)size?size-n:0," (driver lock held %u ms)",tries);
         return n;
     }
     const uint32_t count=native_adreno_recent_count;
