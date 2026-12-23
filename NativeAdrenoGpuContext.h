@@ -63,6 +63,9 @@ public:
     IOReturn bringUp(const ArmSmmu4KIo *io,unsigned bank,unsigned asid,const unsigned slots[2],
         const uint16_t sids[2],void (*progress)(uint32_t step),NativeAdrenoGmuContextReport *report);
     bool ready() const {return ready_;}
+    /* GR-1a: after a power collapse that reset the SMMU, the same bank programmed and routed again through `replay` (the board's replay
+     * guard); the tables, the buffers and the VM stay as they are. Only on a ready context. */
+    IOReturn reprogram(const ArmSmmu4KIo *replay) {return ready_?smmu_.reprogram(replay):kIOReturnNotReady;}
     /* The GPU address size of every table of this bank (ias). */
     unsigned inputBits() const {return input_bits_;}
     const NativeAdrenoMemory &buffer(unsigned index) const {return buffers_[index];}

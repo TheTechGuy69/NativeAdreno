@@ -36,8 +36,24 @@ IOReturn NativeAdrenoSmmuContext::attach(const ArmSmmu4KStream *routes,size_t co
         bank_,&config_,&routes_);
     attach_status_=status;
     if(status!=ArmSmmu4KSuccess) {poisoned_=true;return kIOReturnIOError;}
-    attached_=true;
+    for(size_t i=0;i<count;++i)route_in_[i]=routes[i];
+    route_count_=count;attached_=true;
     return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoSmmuContext::reprogram(const ArmSmmu4KIo *replay)
+{
+    if(!attached_ || poisoned_ || !replay || !route_count_)return kIOReturnBadArgument;
+    const ArmSmmu4KIo live=io_;
+    programmed_=false;attached_=false;
+    program_={};streams_={};routes_={};
+    IOReturn status=program(replay);
+    if(!status) {
+        ArmSmmu4KStream routes[8];
+        for(size_t i=0;i<route_count_;++i)routes[i]=route_in_[i];
+        status=attach(routes,route_count_);
+    }
+    io_=live;   /* the live table operations keep their own Io, as before the collapse */
+    return status;
 }
 IOReturn NativeAdrenoSmmuContext::observe() const
 {

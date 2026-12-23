@@ -25,6 +25,9 @@ class NativeAdrenoSmmuContext final {
     unsigned bank_=0,poll_budget_=0;
     ArmSmmu4KStatus program_status_=ArmSmmu4KSuccess,attach_status_=ArmSmmu4KSuccess;
     bool prepared_=false,programmed_=false,attached_=false,poisoned_=false;
+    /* GR-1a: the routes attach() was given, for reprogram() after a power collapse reset the SMMU. */
+    ArmSmmu4KStream route_in_[8]{};
+    size_t route_count_=0;
 public:
     NativeAdrenoSmmuContext()=default;
     ~NativeAdrenoSmmuContext()=default;
@@ -41,6 +44,10 @@ public:
     IOReturn attach(const ArmSmmu4KStream *,size_t count);
     /* Read-only observation of the owned enabled context. */
     IOReturn observe() const;
+    /* GR-1a (PLAN-gpu-GR.md 9, R5/R9): the SMMU lost this bank in a power collapse (the caller proved every slot reads as at boot). Programs
+     * and attaches the same bank with the same configuration and routes again, through `replay` (the board's replay guard), then gives the
+     * bank its earlier Io back for the live table operations. The tables, the arena and the VM are untouched. Only after attach. */
+    IOReturn reprogram(const ArmSmmu4KIo *replay);
     /* Only after attach; leaves streams faulted by the caller's own recovery. */
     IOReturn disable();
     bool prepared() const {return prepared_;}

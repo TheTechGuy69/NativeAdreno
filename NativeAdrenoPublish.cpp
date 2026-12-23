@@ -228,6 +228,42 @@ extern "C" void native_adreno_set_restart(NativeAdrenoRestart restart,void *cook
     g.restart=restart;g.restart_cookie=cookie;
     if(g.lock)IOLockUnlock(g.lock);
 }
+/* GR-1a (UniXNU-amethyst PLAN-gpu-GR.md 9, R1): a planned GPU restart with no hang, for the board's power-collapse reset test. Under the
+ * driver's lock: waits up to idle_ms (1 ms steps) for the ring fence to reach the newest fence handed out, then ends any latched context
+ * fault and runs the same recover() a hang runs (no guilty job: nothing is replayed; the kernel table goes back in). New submissions wait on
+ * the lock for the whole reset. Not a suspend for the clients (no work was lost): only a failure counts, as a fault, as a hang's would.
+ * out[] (may be null): [0] ms waited for idle, [1] the fence at the restart, [2] the context fault's FSR (0 none), [3] replayed jobs.
+ * kIOReturnBusy: still busy after idle_ms (nothing was done); kIOReturnNotReady: not published or poisoned. */
+extern "C" {volatile uint32_t native_adreno_planned_restarts[2];}   /* [0] done, [1] failed */
+extern "C" IOReturn native_adreno_planned_restart(NativeAdrenoRestart restart,void *cookie,uint32_t idle_ms,uint32_t out[4])
+{
+    if(out)for(unsigned i=0;i<4;++i)out[i]=0;
+    if(!restart)return kIOReturnBadArgument;
+    if(!g.published || !g.lock || !g.submit || !g.ring)return kIOReturnNotReady;
+    IOLockLock(g.lock);
+    if(g.ring->poisoned() || g.submit->poisoned()) {IOLockUnlock(g.lock);return kIOReturnNotReady;}
+    uint32_t waited=0,fence=0;
+    for(;;) {
+        const uint32_t last=g.ring->lastSubmitted();
+        if(g.ring->fenceValue(&fence)) {IOLockUnlock(g.lock);return kIOReturnNotReady;}
+        if(fence==last)break;
+        if(waited>=idle_ms) {IOLockUnlock(g.lock);if(out){out[0]=waited;out[1]=fence;}return kIOReturnBusy;}
+        IOSleep(1);++waited;
+    }
+    uint32_t fault[4]={};
+    if(g.context && !g.context->endFault(fault) && fault[0]) {
+        native_adreno_recovery_fault[0]=native_adreno_recovery_fault[0]+1;
+        for(unsigned i=0;i<4;++i)native_adreno_recovery_fault[1+i]=fault[i];
+    }
+    NativeAdrenoRecovery result{};
+    const IOReturn status=g.submit->recover(restart,cookie,&g.clock,&result);
+    native_adreno_recovery[4]=uint32_t(status?status:result.status);
+    if(status) {g.status.noteFault();native_adreno_planned_restarts[1]=native_adreno_planned_restarts[1]+1;}
+    else native_adreno_planned_restarts[0]=native_adreno_planned_restarts[0]+1;
+    if(out){out[0]=waited;out[1]=fence;out[2]=fault[0];out[3]=result.replayed;}
+    IOLockUnlock(g.lock);
+    return status;
+}
 /* msm's hangcheck timer: every DRM_MSM_HANGCHECK_DEFAULT_PERIOD (500 ms, msm_gpu.h) the ring is checked for progress; a hang restarts the
  * GPU through the board's hook and replays the other submissions (recover_worker). Without a hook a hang is only counted. */
 static void nativeAdrenoReapUnlock();
