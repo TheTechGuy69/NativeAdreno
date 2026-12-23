@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoUserClient.h"
+#include "NativeAdrenoSink.h"
+/* GR-1a2 (NativeAdrenoSink.h): set by the board only after a failed planned reset; the counts are what the judge sees. */
+extern "C" {volatile uint32_t native_adreno_sink;volatile uint64_t native_adreno_sink_counts[NAS_COUNTS];volatile uint32_t native_adreno_sink_fence;}
 extern "C" volatile uint32_t native_adreno_trace_stage;
 /* 0 keeps user BOs cacheable and maintained before every submission (int-070..097); the board sets it from the sheng-gpu-wc boot argument. */
 /* sheng-gpu-owned-coherent=1: the GPU's own BOs use the IO-coherent path (CPU write-back view, GPU write-back inner-shareable mapping) instead of
@@ -687,6 +690,11 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
     if(input_size!=expected_in || output_size!=expected_out)return kIOReturnBadArgument;
     if((expected_in && !input) || (expected_out && !output))return kIOReturnBadArgument;
     IOReturn status=kIOReturnSuccess;
+    if(nas_route(native_adreno_sink,method)==NAS_FAKE) {   /* GR-1a2: after a failed reset, nothing reaches the GPU */
+        status=sinkDispatch(method,input,output,clock);
+        tally_result=status;
+        return status;
+    }
     switch(method) {
     case NativeAdrenoMethodQuery: {
         NativeAdrenoAbiParams reply{};
@@ -803,6 +811,103 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
     }
     tally_result=status;
     return status;
+}
+static void sinkCount(unsigned which) {native_adreno_sink_counts[which]=native_adreno_sink_counts[which]+1;}
+IOReturn NativeAdrenoUserClient::sinkDispatch(uint32_t method,const void *input,void *output,const NativeAdrenoRingClock *clock)
+{
+    if(!open_)return kIOReturnNotReady;
+    switch(method) {
+    case NativeAdrenoMethodSubmit: {
+        NativeAdrenoAbiSubmit &request=submit_request_;
+        memcpy(&request,input,sizeof(request));
+        if(!request.buffer_count || request.buffer_count>NativeAdrenoAbiMaxBuffers)return kIOReturnBadArgument;
+        if(request.queue>=queue_capacity_ || !queues_[request.queue].active)return kIOReturnBadArgument;
+        for(uint32_t i=0;i<request.buffer_count;++i) {
+            const Entry *entry=find(request.buffers[i].handle);
+            if(!entry || !entry->mapped_state || !request.buffers[i].bytes || (request.buffers[i].bytes&3))return kIOReturnBadArgument;
+        }
+        uint32_t last=native_adreno_sink_fence;
+        if(!last)last=ring_?ring_->lastSubmitted():0;
+        const uint32_t fence=nas_next_fence(&last);
+        native_adreno_sink_fence=last;
+        last_fence_=fence;used_=true;
+        NativeAdrenoAbiSubmitReply reply{};reply.fence=fence;
+        memcpy(output,&reply,sizeof(reply));
+        sinkCount(NAS_SUBMITS);
+        return kIOReturnSuccess;
+    }
+    case NativeAdrenoMethodWaitFence: {
+        NativeAdrenoAbiWaitFence request{};
+        memcpy(&request,input,sizeof(request));
+        if(!request.fence)return kIOReturnBadArgument;
+        sinkCount(NAS_WAITS);
+        return kIOReturnSuccess;
+    }
+    case NativeAdrenoMethodBoMap: {
+        NativeAdrenoAbiBoMap request{};
+        memcpy(&request,input,sizeof(request));
+        NativeAdrenoAbiBoMapReply reply{};
+        if(!(request.permissions&1) || (request.permissions&~3u) || request.writeback>1 ||
+            (request.shareability!=2 && request.shareability!=3) || request.reserved || (request.iova&4095))return kIOReturnBadArgument;
+        Entry *entry=find(request.handle);
+        if(!entry || entry->unreleasable)return kIOReturnBadArgument;
+        if(entry->mapped_state)return kIOReturnBusy;
+        const uint64_t end=request.iova+entry->memory.bytes();
+        if(window_bytes_ && (request.iova<window_start_ || end<request.iova || end>window_start_+window_bytes_))return kIOReturnBadArgument;
+        entry->mapped=0;entry->iova=request.iova;entry->mapped_state=true;   /* mapped=0: no VM mapping behind it */
+        reply.iova=request.iova;
+        memcpy(output,&reply,sizeof(reply));
+        sinkCount(NAS_MAPS);
+        return kIOReturnSuccess;
+    }
+    case NativeAdrenoMethodBoFree: {
+        NativeAdrenoAbiBoFree request{};
+        memcpy(&request,input,sizeof(request));
+        Entry *entry=find(request.handle);
+        if(!entry)return kIOReturnBadArgument;
+        if(entry->unreleasable || entry->mapping_leases)return kIOReturnBusy;
+        if(!nas_free_releases(entry->mapped_state,entry->mapped)) {
+            /* mapped before the sink: its pages stay (the GPU's tables still name them); the handle goes */
+            index_.erase(entry->handle);entry->zombie=true;entry->free_fence=0;++zombies_;
+            sinkCount(NAS_FREES_KEPT);
+            return kIOReturnSuccess;
+        }
+        entry->mapped_state=false;entry->mapped=0;entry->iova=0;
+        const IOReturn release=entry->memory.release();
+        if(release)return release;
+        if(entry->imported) {native_adreno_import_live[0]=native_adreno_import_live[0]-1;noteImportState(entry->handle,2);}
+        clear(*entry);
+        sinkCount(NAS_FREES);
+        return kIOReturnSuccess;
+    }
+    case NativeAdrenoMethodBoAlloc: {   /* CPU memory, zeroed by the allocator; no reaping (it unmaps) */
+        NativeAdrenoAbiBoAlloc request{};
+        memcpy(&request,input,sizeof(request));
+        NativeAdrenoAbiBoAllocReply reply{};
+        const IOReturn status=allocBoInner(&request,&reply);
+        if(status)return status;
+        memcpy(output,&reply,sizeof(reply));
+        if(entry_count_)noteLive(stats_slot_,liveObjects());
+        sinkCount(NAS_ALLOCS);
+        return kIOReturnSuccess;
+    }
+    case NativeAdrenoMethodGetTimestamp: {
+        NativeAdrenoAbiTimestamp reply{};
+        reply.ticks=nas_ticks(clock && clock->now_us?clock->now_us(clock->cookie):0);
+        memcpy(output,&reply,sizeof(reply));
+        sinkCount(NAS_TIMESTAMPS);
+        return kIOReturnSuccess;
+    }
+    case NativeAdrenoMethodCloseQueue: {
+        NativeAdrenoAbiQueue request{};
+        memcpy(&request,input,sizeof(request));
+        if(!request.queue || request.queue>=queue_capacity_ || !queues_[request.queue].active)return kIOReturnBadArgument;
+        queues_[request.queue]={};
+        sinkCount(NAS_QUEUES_CLOSED);
+        return kIOReturnSuccess;
+    }
+    default:return kIOReturnUnsupported;
+    }
 }
 IOReturn NativeAdrenoUserClient::cpuMap(const NativeAdrenoAbiBoCpuMap *request,
     NativeAdrenoAbiBoCpuMapReply *reply)

@@ -80,6 +80,7 @@ class NativeAdrenoUserClient final {
     uint64_t next_handle_=1;
     bool open_=false;
     uint32_t last_fence_=0;   /* this client's newest submission */
+    IOReturn sinkDispatch(uint32_t method,const void *input,void *output,const NativeAdrenoRingClock *clock);   /* GR-1a2 (NativeAdrenoSink.h) */
     size_t zombies_=0;
     const NativeAdrenoRingClock *clock_=nullptr;   /* dispatch()'s, for a map that must wait for a zombie at its address */
     bool fencePassed(uint32_t fence);
