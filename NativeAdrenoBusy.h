@@ -26,12 +26,15 @@ struct NativeAdrenoBusy {
 enum {NATIVE_ADRENO_BUSY = 0, NATIVE_ADRENO_BUSY_HANG = 1};
 /* One busy answer. completed = the GPU's completed fence now. NATIVE_ADRENO_BUSY: answer kIOReturnBusy; NATIVE_ADRENO_BUSY_HANG: no progress for
  * NATIVE_ADRENO_BUSY_HANG_US, answer a real error (the streak ends). */
-static inline int native_adreno_busy_step(struct NativeAdrenoBusy *b, uint32_t completed, uint64_t now_us) {
+static inline int native_adreno_busy_step_for(struct NativeAdrenoBusy *b, uint32_t completed, uint64_t now_us, uint64_t bound_us) {
     if (!b->active) {b->active = 1; b->since_us = now_us; b->progress_us = now_us; b->completed = completed; return NATIVE_ADRENO_BUSY;}
     if (completed != b->completed) {b->completed = completed; b->progress_us = now_us; return NATIVE_ADRENO_BUSY;}
-    if (now_us - b->progress_us < NATIVE_ADRENO_BUSY_HANG_US) return NATIVE_ADRENO_BUSY;
+    if (now_us - b->progress_us < bound_us) return NATIVE_ADRENO_BUSY;
     b->active = 0;
     return NATIVE_ADRENO_BUSY_HANG;
+}
+static inline int native_adreno_busy_step(struct NativeAdrenoBusy *b, uint32_t completed, uint64_t now_us) {
+    return native_adreno_busy_step_for(b, completed, now_us, NATIVE_ADRENO_BUSY_HANG_US);
 }
 /* A submit went through: the streak ends. Returns its length in us (0 when none ran). */
 static inline uint64_t native_adreno_busy_end(struct NativeAdrenoBusy *b, uint64_t now_us) {

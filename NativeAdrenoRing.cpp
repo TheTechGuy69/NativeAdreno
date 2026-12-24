@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoRing.h"
+#include "NativeAdrenoHang.h"
 #include "AdrenoPM4.h"
 #include <IOKit/IOLib.h>
 /* Called with each fence right after its submission is committed, when a board sets it (asteroids GpuPowerProbe times the GPU's work
@@ -345,6 +346,53 @@ IOReturn NativeAdrenoRing::submitUnfenced(const uint32_t *words,size_t word_coun
     if(writeWptr(end))return kIOReturnIOError;
     next_=end;
     return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoRing::alive(const NativeAdrenoRingClock *clock,uint32_t timeout_us,uint32_t out[5])
+{
+    enum : uint32_t {MemWrite=0x3d,MemToMem=0x73,WaitMemWrites=0x12,WaitForMe=0x13};
+    if(out)for(unsigned i=0;i<5;++i)out[i]=0;
+    if(!attached_ || poisoned_)return kIOReturnNotReady;
+    if(!clock || !clock->now_us || fence_bytes_<NAH_ALIVE+64)return kIOReturnBadArgument;
+    static uint32_t turn;
+    const uint32_t value=0xa11e0000u|(++turn&0xffffu);   /* never what an earlier run left there */
+    const uint64_t a=fence_iova_+NAH_ALIVE,b=a+4,t=a+8;
+    const uint32_t write[3]={(uint32_t)a,(uint32_t)(a>>32),value},copy[5]={0,(uint32_t)b,(uint32_t)(b>>32),(uint32_t)a,(uint32_t)(a>>32)},
+        stamp[4]={RingFenceEvent|RingFenceEnable,(uint32_t)t,(uint32_t)(t>>32),value};
+    uint32_t words[24]={0};
+    size_t n=packet(words,0,MemWrite,write,3);
+    if(n)n=packet(words,n,WaitMemWrites,nullptr,0);
+    if(n)n=packet(words,n,WaitForMe,nullptr,0);
+    if(n)n=packet(words,n,MemToMem,copy,5);
+    if(n)n=packet(words,n,WaitMemWrites,nullptr,0);
+    if(n)n=packet(words,n,RingFenceOpcode,stamp,4);
+    if(!n)return poison();
+    const IOReturn status=submitUnfenced(words,n);
+    if(status)return status;
+    const uint64_t start=clock->now_us(clock->cookie);
+    for(;;) {
+        if(cache_.acquire(cache_.cookie,fence_,fence_bytes_))return poison();
+        const uint32_t got[3]={fence_[NAH_ALIVE/4],fence_[NAH_ALIVE/4+1],fence_[NAH_ALIVE/4+2]};
+        const uint64_t waited=clock->now_us(clock->cookie)-start;
+        if(out) {out[0]=value;for(unsigned i=0;i<3;++i)out[1+i]=got[i];out[4]=(uint32_t)waited;}
+        if(got[2]==value)return got[0]==value && got[1]==value?kIOReturnSuccess:kIOReturnIOError;
+        if(waited>=timeout_us)return kIOReturnTimeout;
+        IODelay(10);
+        if(clock->idle)(void)clock->idle(clock->cookie);   /* its stop is for client waits; this one is bounded by timeout_us */
+    }
+}
+size_t NativeAdrenoRing::holdWords(uint32_t *words) const
+{
+    if(!attached_ || fence_bytes_<NAH_HOLD+64)return 0;
+    const uint64_t at=fence_iova_+NAH_HOLD;
+    /* WRITE_EQ, POLL_MEMORY (bits 4-5 = 1): waits until the word is 1. */
+    const uint32_t wait[6]={RingWaitWriteEq|1u<<4,(uint32_t)at,(uint32_t)(at>>32),1,0xffffffffu,16};
+    return packet(words,0,RingWaitRegMem,wait,6);
+}
+IOReturn NativeAdrenoRing::releaseHold()
+{
+    if(!attached_ || fence_bytes_<NAH_HOLD+64)return kIOReturnNotReady;
+    fence_[NAH_HOLD/4]=1;
+    return cache_.publish(cache_.cookie,fence_,fence_bytes_)?kIOReturnIOError:kIOReturnSuccess;
 }
 IOReturn NativeAdrenoRing::idle(const NativeAdrenoRingClock *clock,uint32_t timeout_us)
 {

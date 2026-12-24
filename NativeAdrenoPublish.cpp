@@ -173,7 +173,8 @@ extern "C" const char *native_adreno_vm_owner(const void *vm)
 }
 /* GPU hangs (msm hangcheck, NativeAdrenoSubmit::hangCheck) and restarts: [0] hangs, [1] restarts, [2] failed restarts, [3] the last hung
  * fence, [4] the last restart's IOReturn, [5] submissions replayed so far, [6] hangs with a guilty job, [7] hangs of the kernel's own VM. */
-extern "C" {volatile uint32_t native_adreno_recovery[8];}
+extern "C" {volatile uint32_t native_adreno_recovery[8],native_adreno_hang_fence;}   /* native_adreno_hang_fence: the last completed fence at the last hang (GR-1b) */
+extern "C" volatile uint32_t native_adreno_sink;   /* NativeAdrenoUserClient.cpp */
 /* SMMU context faults ended before a restart (NativeAdrenoGpuContext::endFault): [0] how many, then the last one's FSR, FAR lo, FAR hi,
  * FSYNR0. A latched FSR fails every later table operation's proof of the bank, so a restart that left it would poison the tables. */
 extern "C" {volatile uint32_t native_adreno_recovery_fault[5];}
@@ -258,11 +259,64 @@ extern "C" IOReturn native_adreno_planned_restart(NativeAdrenoRestart restart,vo
     NativeAdrenoRecovery result{};
     const IOReturn status=g.submit->recover(restart,cookie,&g.clock,&result);
     native_adreno_recovery[4]=uint32_t(status?status:result.status);
-    if(status) {g.status.noteFault();native_adreno_planned_restarts[1]=native_adreno_planned_restarts[1]+1;}
+    if(status) {
+        /* GR-1b: with recovery on the sink answers the clients from here on (still under the lock), so nobody may see a lost device: GR-1a2
+         * raised the fault count for everyone here, which GetStatus reports even under the sink. */
+        if(native_adreno_recovery_on)native_adreno_sink=1;else g.status.noteFault();
+        native_adreno_planned_restarts[1]=native_adreno_planned_restarts[1]+1;
+    }
     else native_adreno_planned_restarts[0]=native_adreno_planned_restarts[0]+1;
     if(out){out[0]=waited;out[1]=fence;out[2]=fault[0];out[3]=result.replayed;}
     IOLockUnlock(g.lock);
     return status;
+}
+/* GR-1b: the board recovers a hang the hangcheck found (native_adreno_recovery[0] moved; no hook is installed, so the thread below only counts
+ * it), on its own thread: the same recover() with the guilty owner's ban and the alive job. Under the lock it first makes sure the GPU is
+ * still stuck: when the job finished meanwhile nothing is reset (kIOReturnAborted). out: the hung fence, jobs replayed, the context fault's
+ * FSR, 1 = the guilty job was the injected one; name (at least 20 bytes): the guilty process. */
+extern "C" IOReturn native_adreno_hang_restart(NativeAdrenoRestart restart,void *cookie,uint32_t out[4],char *name)
+{
+    for(unsigned i=0;i<4;++i)out[i]=0;
+    name[0]=0;
+    if(!restart || !native_adreno_recovery_on)return kIOReturnBadArgument;
+    if(!g.published || !g.lock || !g.submit || !g.ring)return kIOReturnNotReady;
+    IOLockLock(g.lock);
+    uint32_t done=0;
+    if(g.ring->poisoned() || g.submit->poisoned() || g.ring->fenceValue(&done)) {native_adreno_sink=1;IOLockUnlock(g.lock);return kIOReturnNotReady;}
+    if(done>=g.ring->lastSubmitted() || done!=native_adreno_hang_fence) {IOLockUnlock(g.lock);return kIOReturnAborted;}
+    const uint32_t injected=g.submit->injection()==NAH_INJECTED?g.submit->injectedFence():0;
+    uint32_t fault[4]={};
+    if(g.context && !g.context->endFault(fault) && fault[0]) {
+        native_adreno_recovery_fault[0]=native_adreno_recovery_fault[0]+1;
+        for(unsigned i=0;i<4;++i)native_adreno_recovery_fault[1+i]=fault[i];
+    }
+    NativeAdrenoRecovery result{};
+    const IOReturn status=g.submit->recover(restart,cookie,&g.clock,&result);
+    native_adreno_recovery[3]=result.fence;native_adreno_recovery[4]=uint32_t(status?status:result.status);
+    native_adreno_recovery[5]=native_adreno_recovery[5]+result.replayed;
+    if(result.guilty)native_adreno_recovery[6]=native_adreno_recovery[6]+1;
+    if(result.guilty==g.vm)native_adreno_recovery[7]=native_adreno_recovery[7]+1;
+    if(status) {native_adreno_recovery[2]=native_adreno_recovery[2]+1;native_adreno_sink=1;}
+    else native_adreno_recovery[1]=native_adreno_recovery[1]+1;
+    out[0]=result.fence;out[1]=result.replayed;out[2]=fault[0];out[3]=injected && injected==result.fence;
+    strlcpy(name,result.guilty?native_adreno_vm_owner(result.guilty):"-",20);
+    IOLockUnlock(g.lock);
+    return status;
+}
+/* GR-1b: the injection. op 1 arms it, 0 disarms it, 2 ends an injected wait from the CPU, 3 only reads. Returns NAH_OFF.. (NativeAdrenoHang.h)
+ * after it, or -1 when it was refused; *fence: the injected submission's. */
+extern "C" int native_adreno_injection(unsigned op,uint32_t *fence)
+{
+    if(!g.published || !g.lock || !g.submit)return -1;
+    IOLockLock(g.lock);
+    IOReturn status=kIOReturnSuccess;
+    if(op==1)status=g.submit->armInjection();
+    else if(op==0)g.submit->disarmInjection();
+    else if(op==2)status=g.submit->releaseInjection();
+    const int state=status?-1:int(g.submit->injection());
+    if(fence)*fence=g.submit->injectedFence();
+    IOLockUnlock(g.lock);
+    return state;
 }
 /* msm's hangcheck timer: every DRM_MSM_HANGCHECK_DEFAULT_PERIOD (500 ms, msm_gpu.h) the ring is checked for progress; a hang restarts the
  * GPU through the board's hook and replays the other submissions (recover_worker). Without a hook a hang is only counted. */
@@ -274,6 +328,7 @@ static void nativeAdrenoHangcheck(void *,wait_result_t)
         IOLockLock(g.lock);
         bool hung=false;
         if(g.submit && !g.submit->hangCheck(&hung) && hung) {
+            if(g.ring)native_adreno_hang_fence=g.ring->currentFence();   /* before the count: the board reads the count */
             native_adreno_recovery[0]=native_adreno_recovery[0]+1;
             if(g.restart) {
                 uint32_t fault[4]={};

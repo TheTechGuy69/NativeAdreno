@@ -118,6 +118,12 @@ public:
     IOReturn restart(uint32_t completed);
     /* The fence value the CP last wrote, read even when the ring is poisoned (the recovery's starting point). */
     IOReturn fenceValue(uint32_t *value);
+    /* GR-1b: our own job after a restart: write a value, copy it, then a timestamp (no ring fence is used up). Success only when all three
+     * words read back the value. out (may be null): the value, the word, the copy, the timestamp, us waited. */
+    IOReturn alive(const NativeAdrenoRingClock *,uint32_t timeout_us,uint32_t out[5]);
+    /* GR-1b: the 7 words of a wait for a memptrs word that stays 0 (0: no room in the page), and the CPU's write that ends it. */
+    size_t holdWords(uint32_t *words) const;
+    IOReturn releaseHold();
     /* Words without a timestamp fence, for the restart's CP init and secure-mode packets (a7xx_cp_init and a6xx_hw_init send theirs
      * outside any submission and wait with a6xx_idle); no fence number is used, so the replayed submissions keep theirs. */
     IOReturn submitUnfenced(const uint32_t *words,size_t word_count);

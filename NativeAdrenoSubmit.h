@@ -5,6 +5,7 @@
 #include "NativeAdrenoVm.h"
 #include "NativeAdrenoBusy.h"
 #include "NativeAdrenoTurn.h"
+#include "NativeAdrenoHang.h"
 
 /* IBs of one submission: a whole frame, so the ring prologue (cache flush, idle wait, thread switch) runs once per frame. */
 enum : size_t {NativeAdrenoSubmitMaxBuffers=128};
@@ -29,6 +30,12 @@ struct NativeAdrenoRecovery {
     NativeAdrenoVm *guilty;    /* the VM of the hung submission, null when no job held that fence */
     IOReturn status;
 };
+/* GR-1b (NativeAdrenoHang.h): 1 = the board recovers hangs; 0 (default): nothing below changes anything. */
+extern "C" volatile uint32_t native_adreno_recovery_on;
+/* [0] alive jobs run, [1] passed, then the last one's value, word, copy, timestamp, us. */
+extern "C" volatile uint32_t native_adreno_alive[7];
+/* [0] clients banned, [1] hung jobs of a client that is not banned, [2] Busy answers that were real errors without the recovery. */
+extern "C" volatile uint32_t native_adreno_bans[3];
 /* Each client's queues are one range of the shared queue space: client n owns [n << 32, (n + 1) << 32). */
 enum : uint64_t {NativeAdrenoQueueRange=UINT64_C(1)<<32};
 struct NativeAdrenoSubmitStats {
@@ -58,7 +65,7 @@ class NativeAdrenoSubmit final {
         NativeAdrenoVm *vm=nullptr;   /* the GPU address space (process page table) the job's buffers belong to */
         uint32_t context=0;           /* the ring context it ran in (NativeAdrenoRing::useContext) */
         size_t word_count=0;          /* its ring words (the IB packets), kept to replay it after a GPU restart */
-        uint32_t words[NativeAdrenoSubmitMaxBuffers*4]{};
+        uint32_t words[NativeAdrenoSubmitMaxBuffers*4+NAH_WAIT_WORDS]{};
     };
     /* The jobs, grown on demand; a job never moves. Iterates as Job &. */
     struct JobList {
@@ -91,7 +98,8 @@ class NativeAdrenoSubmit final {
     uint32_t audit_tick_=0;   /* submissions since attach; every eighth one audits its IB lines */
     /* submit()'s distinct buffers and ring words: too large for the kernel stack at 128 IBs (callers serialize every method) */
     uint64_t scratch_handles_[NativeAdrenoSubmitMaxBuffers]{};
-    uint32_t scratch_words_[NativeAdrenoSubmitMaxBuffers*4]{};
+    uint32_t scratch_words_[NativeAdrenoSubmitMaxBuffers*4+NAH_WAIT_WORDS]{};
+    unsigned injection_=NAH_OFF;uint32_t injected_fence_=0;NativeAdrenoVm *injected_vm_=nullptr;
     Job *find(uint32_t fence);
     Job *free();
     IOReturn release(Job &);
@@ -146,6 +154,14 @@ public:
      * moves past it, restart resets the GPU, the guilty job is retired, then every later job is submitted again with its own fence
      * (a job of an unusable VM without its buffers). Callers serialize this with every other method. A failed restart poisons. */
     IOReturn recover(NativeAdrenoRestart restart,void *cookie,const NativeAdrenoRingClock *,NativeAdrenoRecovery *);
+    /* GR-1b: the injected hang. arm: the next submission of a WebKit process ends in a wait that never comes true; disarm: not any more
+     * (an injected one stays); release: the CPU ends the wait (the way out when nothing recovers it). */
+    IOReturn armInjection();
+    void disarmInjection() {if(injection_==NAH_ARMED)injection_=NAH_OFF;}
+    IOReturn releaseInjection();
+    unsigned injection() const {return injection_;}
+    uint32_t injectedFence() const {return injected_fence_;}
+    const NativeAdrenoVm *injectedVm() const {return injected_vm_;}
     bool poisoned() const {return poisoned_;}
     size_t outstanding() const;
     NativeAdrenoSubmitStats stats() const {return stats_;}

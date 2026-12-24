@@ -12,6 +12,8 @@ enum : uint32_t {SubmitIndirectBuffer=0x3f,SubmitIbWords=3,
     SubmitAuditBytes=256u*1024u};   /* IB bytes the write-combine audit compares per submission */
 extern "C" {volatile uint32_t native_adreno_coherence[8];}
 /* IBs per submission: [0] submissions, [1] IBs, [2] the most in one, [3] submissions with more than 16 (one frame was several before). */
+extern "C" {volatile uint32_t native_adreno_recovery_on,native_adreno_alive[7],native_adreno_bans[3];}   /* GR-1b, NativeAdrenoSubmit.h */
+extern "C" const char *native_adreno_vm_owner(const void *vm) __attribute__((weak));   /* NativeAdrenoPublish.cpp; absent on the host */
 extern "C" {volatile uint32_t native_adreno_submit_ibs[4];}
 /* The submission (1-based count) at which the write-combine audit found a dirty IB line or failed; 0 = never. */
 extern "C" {volatile uint32_t native_adreno_wc_distrusted;}
@@ -167,6 +169,9 @@ IOReturn NativeAdrenoSubmit::admit(NativeAdrenoVm *vm,const NativeAdrenoRingCloc
     if(!status) {nat_cost_switch(native_adreno_turn_costs,tag,nat_switched(t,vm,tag,after-now,after));return kIOReturnSuccess;}
     if(status!=kIOReturnTimeout)return status;
     if(nat_tried(t,vm,after-now,after)) {
+        if(native_adreno_recovery_on && ring_->currentFence()<ring_->lastSubmitted() && still_checks_) {   /* GR-1b: a stuck job, not starvation */
+            native_adreno_bans[2]=native_adreno_bans[2]+1;return busy(clock,0);
+        }
         b[4]=b[4]+1;b[7]=after/1000;b[8]=ring_->currentFence();b[9]=ring_->lastSubmitted();b[10]=4;b[11]=0;
         busy_.active=0;
         return kIOReturnTimeout;   /* starved: a real error */
@@ -180,7 +185,11 @@ IOReturn NativeAdrenoSubmit::busy(const NativeAdrenoRingClock *clock,unsigned ki
     if(kind<3 || (kind>=12 && kind<16))b[kind]=b[kind]+1;
     if(!clock || !clock->now_us)return kIOReturnBusy;   /* a kernel submit: no clock, no bound (as before G8b-3) */
     const uint64_t now=clock->now_us(clock->cookie);
-    if(native_adreno_busy_step(&busy_,ring_->currentFence(),now)==NATIVE_ADRENO_BUSY) {b[11]=b[11]+1;return kIOReturnBusy;}
+    const uint64_t stuck=busy_.active?now-busy_.progress_us:0;
+    if(native_adreno_busy_step_for(&busy_,ring_->currentFence(),now,native_adreno_recovery_on?NAH_BUSY_US:NATIVE_ADRENO_BUSY_HANG_US)==NATIVE_ADRENO_BUSY) {
+        if(stuck>=NATIVE_ADRENO_BUSY_HANG_US && busy_.progress_us!=now)native_adreno_bans[2]=native_adreno_bans[2]+1;   /* GR-1b only */
+        b[11]=b[11]+1;return kIOReturnBusy;
+    }
     b[3]=b[3]+1;b[7]=now/1000;b[8]=ring_->currentFence();b[9]=ring_->lastSubmitted();b[10]=3;b[11]=0;
     return kIOReturnTimeout;   /* no GPU progress for the bound: a real hang, a real error */
 }
@@ -363,7 +372,11 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         for(size_t i=0;i<handle_count;++i) {vm_->retireJobAfterCompletion(handles[i]);++stats_.references_retired;}
         return status;
     }
+    const size_t plain_words=word_count;
+    const bool inject=injection_==NAH_ARMED && native_adreno_recovery_on && nah_target(who);   /* GR-1b */
+    if(inject)word_count+=ring_->holdWords(words+word_count);
     status=ring_->submitFramed(words,word_count,&value);
+    if(!status && word_count!=plain_words) {injection_=NAH_INJECTED;injected_fence_=value;injected_vm_=vm;}
     if(status) {
         /* A poisoned ring may already have consumed the WPTR write, so the
          * referenced buffers cannot be retired here. */
@@ -606,6 +619,21 @@ bool NativeAdrenoSubmit::madeProgress()
     ++progress_retries_;
     return true;
 }
+IOReturn NativeAdrenoSubmit::armInjection()
+{
+    if(!attached_ || poisoned_ || !native_adreno_recovery_on)return kIOReturnNotReady;
+    uint32_t words[NAH_WAIT_WORDS]={};
+    if(injection_>=NAH_INJECTED || ring_->holdWords(words)!=NAH_WAIT_WORDS)return kIOReturnBusy;   /* a released wait's word is 1: it would hold nothing */
+    injection_=NAH_ARMED;injected_fence_=0;injected_vm_=nullptr;
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoSubmit::releaseInjection()
+{
+    if(injection_!=NAH_INJECTED)return kIOReturnNotReady;
+    const IOReturn status=ring_->releaseHold();
+    if(!status)injection_=NAH_RELEASED;
+    return status;
+}
 IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
 {
     if(!hung)return kIOReturnBadArgument;*hung=false;
@@ -642,11 +670,18 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
     if(guilty) {
         NativeAdrenoVm *vm=guilty->vm?guilty->vm:vm_;
         vm->noteHang(vm!=vm_);out->guilty=vm;
+        if(native_adreno_recovery_on) {   /* GR-1b: the owner of the hung job alone loses its device */
+            const char *owner=vm==vm_ || !native_adreno_vm_owner?nullptr:native_adreno_vm_owner(vm);
+            const bool ban=nah_bannable(owner);
+            if(ban)vm->ban();
+            native_adreno_bans[ban?0:1]=native_adreno_bans[ban?0:1]+1;
+        }
     }
     IOReturn status=restart(cookie,ring_,hung);
     out->status=status;
     if(status)return poison();
-    poisoned_=false;hang_fence_=hung;progress_retries_=0;
+    poisoned_=false;hang_fence_=hung;progress_retries_=0;still_checks_=0;busy_.active=0;
+    if(injection_==NAH_INJECTED)injection_=NAH_OFF;
     if(guilty) {status=release(*guilty);if(status)return status;}
     /* The GPU is idle after the restart's CP init: the CPU installs the kernel table, and each replayed job switches to its own. */
     if(table_mode_) {
@@ -654,13 +689,27 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
         if(table_mode_==2)ring_->tableInstalled(vm_->ttbr0());
         table_vm_=vm_;
     }
+    if(native_adreno_recovery_on) {   /* GR-1b: our own job first; no client's job runs on a GPU that did not answer it */
+        uint32_t detail[5]={};
+        native_adreno_alive[0]=native_adreno_alive[0]+1;
+        status=ring_->alive(clock,NAH_ALIVE_US,detail);
+        for(unsigned i=0;i<5;++i)native_adreno_alive[2+i]=detail[i];
+        if(status) {out->status=status;(void)poison();return status;}
+        native_adreno_alive[1]=native_adreno_alive[1]+1;
+    }
     uint32_t nop=0;
     if(AdrenoPM4Type7(0x10,0,&nop)!=AdrenoPM4Success)return poison();   /* CP_NOP */
     for(uint32_t next=hung+1;next && next<=last;++next) {
         Job *job=find(next);
         NativeAdrenoVm *vm=job && job->vm?job->vm:vm_;
         const bool run=job && !vm->unusable() && job->word_count;
-        status=useVm(vm,clock);
+        if(table_mode_==1 && vm!=table_vm_) {
+            /* GR-1b: useVm would wait for every outstanding job, the ones not replayed yet included: with a job queued behind the hung one the
+             * recovery itself failed. Only what this loop submitted can finish. */
+            if(next-1>hung)status=wait(next-1,clock,2000000);
+            if(!status)status=write_table_(table_cookie_,vm->ttbr0());
+            if(!status) {native_adreno_table_switches[1]=native_adreno_table_switches[1]+1;table_vm_=vm;}
+        } else status=useVm(vm,clock);
         if(status)return poison();
         ring_->useContext(job?job->context:0);
         uint32_t value=0;
