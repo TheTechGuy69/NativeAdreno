@@ -304,6 +304,17 @@ extern "C" IOReturn native_adreno_hang_restart(NativeAdrenoRestart restart,void 
     IOLockUnlock(g.lock);
     return status;
 }
+/* A new connection's address space and process. With the table full, only the entry of a closed connection whose address came back is written again:
+ * nobody is ever called by the name of the process that had the address before (gr2b); without an entry the name is "?". */
+static void noteVmName(const void *vm,const char name[20])
+{
+    uint32_t i=gVmNamesUsed;
+    if(i>=sizeof gVmNames/sizeof gVmNames[0])for(i=gVmNamesUsed;i-->0;)if(gVmNames[i].vm==vm)break;
+    if(i>=sizeof gVmNames/sizeof gVmNames[0])return;
+    if(i==gVmNamesUsed)++gVmNamesUsed;
+    gVmNames[i].vm=vm;memcpy(gVmNames[i].name,name,sizeof gVmNames[0].name);gVmNames[i].name[sizeof gVmNames[0].name-1]=0;
+    gVmNames[i].pid=gVmNames[i].jobs=0;
+}
 /* gr2: jobs per process address space, and the process of one, for the board's rows. */
 extern "C" void native_adreno_note_job(const void *vm)
 {
@@ -545,10 +556,7 @@ bool AGXDeviceUserClient::mount(bool kernel)
             for(unsigned i=1;!server && row==4 && i<4;++i)if(!g.rows[i])row=i;
             if(row<4)g.rows[row]=true;
             core->setStatsSlot(row);
-            if(!kernel && vm && gVmNamesUsed<sizeof gVmNames/sizeof gVmNames[0]) {   /* G8b-1 (b0) */
-                gVmNames[gVmNamesUsed].vm=vm;memcpy(gVmNames[gVmNamesUsed].name,name_,sizeof gVmNames[0].name);
-                gVmNames[gVmNamesUsed].name[sizeof gVmNames[0].name-1]=0;++gVmNamesUsed;
-            }
+            if(!kernel && vm)noteVmName(vm,name_);   /* G8b-1 (b0) */
             core_=core;core=nullptr;space_=space;space=nullptr;row_=row;kernel_=kernel;live_=true;ok=true;
             if(kernel)g.kernel_client=true;
             ++g.opened;

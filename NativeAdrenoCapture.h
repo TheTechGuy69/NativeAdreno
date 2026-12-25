@@ -159,7 +159,8 @@ static inline const char *nac_life_text(uint32_t c)
 }
 struct NacJobId {const void *vm;uint32_t fence;uint64_t vm_next,sent_ms;};
 /* need: the process's newest submission at the free. At or after the job's fence: the job may name that buffer, so it must stay until then. */
-static inline uint32_t nac_life_class(const struct NacLifeLog *l,uint32_t index,const struct NacJobId *j)
+#define NAC_LIFE_STEPS 1000000u   /* comparisons in one view: it runs before the recovery, under the driver's lock (without the limit up to 4.2 million) */
+static inline uint32_t nac_life_class(const struct NacLifeLog *l,uint32_t index,const struct NacJobId *j,uint32_t *steps)
 {
     const struct NacLife *e=&l->e[index%NAC_LIFE];
     const uint32_t first=l->count>NAC_LIFE?l->count-NAC_LIFE:0;
@@ -173,6 +174,8 @@ static inline uint32_t nac_life_class(const struct NacLifeLog *l,uint32_t index,
     for(uint32_t k=index;k-->first;) {   /* mapped while the job ran: over something the process gave up shortly before it or since? */
         const struct NacLife *u=&l->e[k%NAC_LIFE];
         if(u->ms+2000<j->sent_ms)break;   /* in order of time: nothing older counts */
+        if(!*steps)break;
+        --*steps;
         if(u->vm!=j->vm || u->kind!=NAC_UNMAPPED)continue;
         if(u->page && u->page==e->page && !(u->imported && e->imported))return NAC_L_PAGE;
         if(e->vm==j->vm && nac_overlap(u->iova,u->bytes,e->iova,e->bytes))c=NAC_L_ADDRESS;
@@ -181,13 +184,15 @@ static inline uint32_t nac_life_class(const struct NacLifeLog *l,uint32_t index,
 }
 #define NAC_LIFE_ROWS 48
 #define NAC_LIFE_EACH 8   /* rows per class (gr2b: 116 harmless frees had used up all 24 rows), the newest */
-struct NacLifeView {uint32_t n,total[NAC_L_CLASSES],complete;struct NacLife row[NAC_LIFE_ROWS];uint32_t cls[NAC_LIFE_ROWS];};   /* complete: the list reaches back 2 s before the job */
+struct NacLifeView {uint32_t n,total[NAC_L_CLASSES],complete,cut;struct NacLife row[NAC_LIFE_ROWS];uint32_t cls[NAC_LIFE_ROWS];};   /* complete: the list reaches back 2 s before the job; cut: NAC_LIFE_STEPS used up, the newest events were not all compared */
 static inline void nac_life_view(struct NacLifeLog *l,const struct NacJobId *j,struct NacLifeView *v)
 {
     memset(v,0,sizeof *v);
     const uint32_t first=l->count>NAC_LIFE?l->count-NAC_LIFE:0;
     v->complete=!first || l->e[first%NAC_LIFE].ms+2000<=j->sent_ms;
-    for(uint32_t k=first;k!=l->count;++k) {const uint32_t c=nac_life_class(l,k,j);l->cls[k%NAC_LIFE]=(uint8_t)c;if(c)++v->total[c];}
+    uint32_t steps=NAC_LIFE_STEPS;
+    for(uint32_t k=first;k!=l->count;++k) {const uint32_t c=nac_life_class(l,k,j,&steps);l->cls[k%NAC_LIFE]=(uint8_t)c;if(c)++v->total[c];}
+    v->cut=!steps;
     for(uint32_t want=1;want<NAC_L_CLASSES;++want) {
         uint32_t shown=0;
         for(uint32_t k=l->count;k-->first && shown<NAC_LIFE_EACH && shown<v->total[want];)

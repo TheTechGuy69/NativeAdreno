@@ -257,6 +257,12 @@ int main()
         nac_life_view(&l,&j,&v);
         CHECK(v.complete && v.total[NAC_L_BEFORE]==116 && v.total[NAC_L_ASKED]==44 && v.total[NAC_L_NEW]==4 && v.n==2*NAC_LIFE_EACH+4);
         CHECK(v.cls[0]==NAC_L_BEFORE && v.row[0].iova==0x100000+0x1000*115 && v.cls[NAC_LIFE_EACH]==NAC_L_ASKED && v.cls[2*NAC_LIFE_EACH]==NAC_L_NEW && v.row[2*NAC_LIFE_EACH].handle==73);
+        CHECK(!v.cut);
+        /* the most work there can be (half frees, half maps): it stops at the limit, says so, and the totals stay right */
+        l=m;
+        for(unsigned i=0;i<NAC_LIFE;++i)add(9000,i<NAC_LIFE/2?NAC_UNMAPPED:NAC_MAPPED,i<NAC_LIFE/2?20:60+i,0x1000ull*i,0x1000000ull+0x1000*i,&job_vm,98,98,0);
+        nac_life_view(&l,&j,&v);CHECK(v.cut && v.total[NAC_L_BEFORE]==NAC_LIFE/2 && v.total[NAC_L_NEW]==NAC_LIFE/2);
+        {uint32_t steps=5;(void)nac_life_class(&l,l.count-1,&j,&steps);CHECK(!steps);steps=NAC_LIFE_STEPS;(void)nac_life_class(&l,l.count-1,&j,&steps);CHECK(steps==NAC_LIFE_STEPS-(NAC_LIFE-1));}
     }
     /* 8. the packets: every header the kit makes is read back, broken parity is not */
     for(uint32_t op=0;op<128;++op)for(uint32_t n:{0u,1u,6u,300u}) {NacPacket p;const uint32_t h=seven(op,n);CHECK(nac_packet(h,&p) && p.type==7 && p.id==op && p.count==n && !nac_packet(h^(1u<<23),&p) && !nac_packet(h^(1u<<15),&p));}
