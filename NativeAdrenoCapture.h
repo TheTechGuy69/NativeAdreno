@@ -217,6 +217,30 @@ static inline int nac_life_at(const struct NacLifeLog *l,const void *vm,uint64_t
 struct NacWindow {uint32_t ok,unread,pipe,level,source;struct NacPos pos;uint64_t first;uint32_t n,stop,word[NAC_WORDS];int32_t at,before;};   /* stop: the index in word[] the CP reached; unread: a buffer is mapped there, reading it failed (not ok) */
 struct NacWaitFact {uint32_t window;struct NacWait w;uint32_t cpu,ram,over,live,late;uint64_t handle,base,bytes;uint32_t history;struct NacLife last;};   /* over: bit 0 by the CPU's value, bit 1 by RAM's */
 #define NAC_WAITS 4
+/* gr2c: how the job got there, from memory (no register): the words of the buffer BV stands in, up to its place, and the state groups these words set
+ * (groups set earlier, in another buffer or before these words, are not in it) (CP_SET_DRAW_STATE: the registers of the next draw), each group's first words. */
+#define NAC_LEAD 128
+#define NAC_GROUPS 64   /* the id has 6 bits since A750 */
+#define NAC_GROUP_WORDS 24
+struct NacGroup {uint32_t set,header,n,unread;uint64_t at;uint32_t word[NAC_GROUP_WORDS];};   /* set: 1 = in force; header: count in bits 0-15, group in 24-29 */
+static inline void nac_groups(const uint32_t *w,unsigned n,struct NacGroup g[NAC_GROUPS],uint32_t *known)
+{
+    memset(g,0,sizeof *g*NAC_GROUPS);*known=0;
+    for(unsigned s=0;s<n;++s) {   /* the first start from which the headers chain to the end; a packet the place lies inside counts as not run */
+        unsigned i=s;struct NacPacket p;
+        while(i<n && nac_packet(w[i],&p) && i+1+p.count<=n)i+=1+p.count;
+        if(i<n && !nac_packet(w[i],&p))continue;
+        for(i=s;i<n && nac_packet(w[i],&p) && i+1+p.count<=n;i+=1+p.count) {
+            if(p.type!=7 || p.id!=0x43)continue;
+            for(unsigned k=i+1;k+3<=i+1+p.count;k+=3) {
+                struct NacGroup *q=&g[(w[k]>>24)&63u];
+                if(w[k]&(1u<<18)) {memset(g,0,sizeof *g*NAC_GROUPS);continue;}   /* DISABLE_ALL_GROUPS */
+                q->header=w[k];q->at=nac_u64(w+k+1);q->set=!(w[k]&(1u<<17)) && (w[k]&0xffffu) && q->at;
+            }
+        }
+        *known=1;return;
+    }
+}
 #define NAC_IBS 16
 #define NAC_JOBS 16
 struct NacCapture {
@@ -230,6 +254,7 @@ struct NacCapture {
     uint32_t waits;struct NacWaitFact wait[NAC_WAITS];
     uint32_t jobs;struct {uint32_t fence,age_ms,ibs;uint64_t tag;} job[NAC_JOBS];
     struct NacLifeView life;
+    uint32_t lead_n,lead_unread,groups_known;uint64_t lead_at,lead_base;uint32_t lead[NAC_LEAD];struct NacGroup group[NAC_GROUPS];   /* gr2c */
 };
 
 /* ---- the healthy sample: ONE look at an ordinary job that has just started, at a fixed time of the boot, to prove the registers ---- */
@@ -248,14 +273,17 @@ static inline void nac_sample_set(struct NacSample *s,const struct NacRegs *r,ui
 #define NAC_LOOKS_MAX 30u           /* looks at one job */
 #define NAC_LIMIT_US 10000000u
 struct NacSlowRow {uint32_t fence;uint64_t tag;uint32_t ms,old_ms,new_ms,why,detector_ms,still_ms,moved,reads,unread,end;};   /* *_ms: 0 = never said so; why: 1 detector, 2 not moving, 3 limit; end: 1 finished, 2 killed */
-struct NacSlow {uint32_t fence,checks,still,int_base,base_ok,have_pos;uint64_t tag,since_us,pos;struct NacSlowRow row;};
+struct NacSlow {uint32_t seen_ok,seen;   /* gr2c: the detector's bit at the last check that read it, whatever job ran then; kept from job to job */
+    uint32_t fence,checks,still,int_base,base_ok,have_pos;uint64_t tag,since_us,pos;struct NacSlowRow row;};
 static inline uint32_t nac_ms(uint64_t from,uint64_t to) {const uint64_t m=(to-from)/1000;return m?(uint32_t)m:1u;}
 /* The watched job ended. 1: *out is its row. */
 static inline int nac_slow_end(struct NacSlow *s,uint64_t now,uint32_t end,struct NacSlowRow *out)
 {
     const int row=s->fence && s->checks>=NAC_SLOW_CHECKS;
     if(row) {*out=s->row;out->fence=s->fence;out->tag=s->tag;out->ms=nac_ms(s->since_us,now);out->end=end;}
+    const uint32_t ok=s->seen_ok,seen=s->seen;
     memset(s,0,sizeof *s);
+    s->seen_ok=ok || end==2;s->seen=end==2?0:seen;   /* a recovery resets the GPU and with it the bit (gr2b: clear at t=780 after three hangs) */
     return row;
 }
 static inline void nac_slow_decide(struct NacSlow *s,uint64_t now)
@@ -265,18 +293,21 @@ static inline void nac_slow_decide(struct NacSlow *s,uint64_t now)
     if(why) {s->row.new_ms=nac_ms(s->since_us,now);s->row.why=why;}
 }
 /* One hang check: reads only. fence: the oldest unfinished job (0 none), old_says: the old rule called it hung at this check, int_ok/int0: the
- * detector's bit (kept from before the job: only a new one counts, nothing clears it). 1: *out is the row of the job that ended before this one. */
+ * detector's bit (kept from before the job: only a new one counts, only a GPU reset clears it). gr2c: "before the job" is the last check before
+ * its first one, not the first one itself: in gr2b's hangs 2 and 3 the bit came within the job's first 500 ms and was taken for an old one. 1: *out is the row of the job that ended before this one. */
 static inline int nac_slow_step(struct NacSlow *s,uint64_t now,uint32_t fence,uint64_t tag,int old_says,int int_ok,uint32_t int0,struct NacSlowRow *out)
 {
     int row=0;
     if(fence!=s->fence) {
         row=nac_slow_end(s,now,1,out);
         if(!fence)return row;
-        s->fence=fence;s->tag=tag;s->since_us=now;s->checks=1;s->base_ok=int_ok!=0;s->int_base=int0&NAC_INT0_HANG;
+        s->fence=fence;s->tag=tag;s->since_us=now;s->checks=1;s->base_ok=int_ok!=0;s->int_base=int0&NAC_INT0_HANG&(s->seen_ok?s->seen:~0u);
+        if(int_ok) {s->seen_ok=1;s->seen=int0&NAC_INT0_HANG;}
         return row;
     }
     if(!fence)return 0;
     ++s->checks;
+    if(int_ok) {s->seen_ok=1;s->seen=int0&NAC_INT0_HANG;}
     if(int_ok && s->base_ok && !s->int_base && (int0&NAC_INT0_HANG) && !s->row.detector_ms)s->row.detector_ms=nac_ms(s->since_us,now);
     if(old_says && !s->row.old_ms)s->row.old_ms=nac_ms(s->since_us,now);
     nac_slow_decide(s,now);

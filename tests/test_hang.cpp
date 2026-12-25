@@ -25,6 +25,8 @@ static struct {
     std::vector<uint64_t> ran;          /* the IBs the CP ran, in order */
     std::vector<uint64_t> hangs;        /* IBs that never end */
     unsigned waits;
+    uint32_t waited;                    /* the fence of the last CP_WAIT_TIMESTAMP since a job ended; ~0 none */
+    std::vector<uint32_t> resets;       /* gr2c: each CP_RESET_CONTEXT_STATE, with that fence */
 } cp;
 static uint32_t *mem(uint64_t iova) {return iova>=FenceIova && iova<FenceIova+sizeof fencemem?&fencemem[(iova-FenceIova)/4]:nullptr;}
 static void cpRun()
@@ -46,10 +48,11 @@ static void cpRun()
             CHECK((p[0]&7)==3 && mem(at) && p[4]==0xffffffffu);
             ++cp.waits;
             if(*mem(at)!=p[3]) {cp.stuck=true;return;}
-        } else if(op==0x14) {CHECK(mem(at));if(*mem(at)<p[3]) {cp.stuck=true;return;}}
+        } else if(op==0x14) {CHECK(mem(at));if(*mem(at)<p[3]) {cp.stuck=true;return;}cp.waited=p[3];}
+        else if(op==0x1f)cp.resets.push_back(cp.waited);
         else if(op==0x3d) {const uint64_t to=(uint64_t)p[1]<<32|p[0];CHECK(mem(to));*mem(to)=p[2];}
         else if(op==0x73) {const uint64_t from=(uint64_t)p[4]<<32|p[3];CHECK(p[0]==0 && mem(at) && mem(from));*mem(at)=cp.bad_copy?0:*mem(from);}
-        else if(op==0x46 && count==4 && (p[0]&(1u<<27))) {CHECK(mem(at));*mem(at)=p[3];}
+        else if(op==0x46 && count==4 && (p[0]&(1u<<27))) {CHECK(mem(at));*mem(at)=p[3];cp.waited=~0u;}   /* a job's end: a wait before it is no wait for it */
         cp.rptr=(cp.rptr+1+count)&8191;
     }
 }
@@ -120,7 +123,7 @@ static IOReturn writeTable(void *c,uint64_t v) {static_cast<Rig *>(c)->table=v;r
 static Rig *rig(uint32_t recovery,unsigned table_mode)
 {
     std::memset(ringmem,0xef,sizeof ringmem);std::memset(fencemem,0,sizeof fencemem);
-    std::memset(cp.regs,0,sizeof cp.regs);cp.rptr=cp.wptr=0;cp.dead=cp.bad_copy=cp.stuck=false;cp.ran.clear();cp.hangs.clear();cp.waits=0;clock_us=1000000;
+    std::memset(cp.regs,0,sizeof cp.regs);cp.rptr=cp.wptr=0;cp.dead=cp.bad_copy=cp.stuck=false;cp.ran.clear();cp.hangs.clear();cp.waits=0;cp.waited=0;cp.resets.clear();clock_us=1000000;
     native_adreno_recovery_on=recovery;
     for(auto &v:native_adreno_alive)v=0;
     for(auto &v:native_adreno_bans)v=0;

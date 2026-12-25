@@ -883,6 +883,19 @@ bool NativeAdrenoSubmit::capture(NacCapture *o)
         }
         f.history=(uint32_t)nac_life_at(&native_adreno_life,own,wait.at,&f.last);
     }
+    /* gr2c: BV's buffer from its start (or the last NAC_LEAD words before its place), then the state groups set there. Its deepest level that is mapped. */
+    for(unsigned level=3;r.ok && level && !o->lead_at;--level) {
+        const NacPos at=nac_pos(&r.pipe[1],level,0);
+        if(!at.base || (at.base&3) || !at.reached || !own->handleAt(at.base))continue;
+        const uint32_t n=at.reached<NAC_LEAD?at.reached:NAC_LEAD;
+        o->lead_base=at.base;o->lead_at=at.base+4ull*(at.reached-n);
+        if(own->peekWordsUncached(o->lead_at,o->lead,n)) {o->lead_unread=1;break;}
+        o->lead_n=n;nac_groups(o->lead,n,o->group,&o->groups_known);
+        for(NacGroup &g:o->group)if(g.set) {
+            const uint32_t words=(g.header&0xffffu)<NAC_GROUP_WORDS?g.header&0xffffu:NAC_GROUP_WORDS;
+            if(own->peekWordsUncached(g.at,g.word,words))g.unread=1;else g.n=words;
+        }
+    }
     if(job) {
         const NacJobId id{own,o->fence,job->vm_next,job->since_us/1000};
         nac_life_view(&native_adreno_life,&id,&o->life);

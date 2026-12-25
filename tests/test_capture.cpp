@@ -185,17 +185,75 @@ int main()
         cp.hangs={r->web.iova};CHECK(!send(r,r->web,&f));for(unsigned n=0;n<24;++n) {clock_us+=500000;a8.ib[0][0].reached=400+n;check(r,&h);}
         cp.hangs.clear();cpRun();clock_us+=500000;check(r,&h);
         CHECK(native_adreno_watched.slow_count==4 && native_adreno_watched.slow[3].why==3 && native_adreno_watched.slow[3].new_ms>=10000 && native_adreno_watched.wrong==2);
-        /* the detector: only a new edge counts; a bit left from before never does */
-        a8.int0=NAC_INT0_HANG;cp.hangs={r->web.iova};CHECK(!send(r,r->web,&f));
+        /* the detector: only a new edge counts; a bit an earlier check already saw never does */
+        a8.int0=NAC_INT0_HANG;cp.hangs={r->web.iova};CHECK(!send(r,r->web,&f));clock_us+=500000;check(r,&h);clock_us+=500000;check(r,&h);cp.hangs.clear();cpRun();check(r,&h);   /* an earlier job's checks see it */
+        cp.hangs={r->web.iova};CHECK(!send(r,r->web,&f));
         for(unsigned n=0;n<4;++n) {clock_us+=500000;a8.ib[0][0].reached=100+n;check(r,&h);}
         cp.hangs.clear();cpRun();check(r,&h);CHECK(native_adreno_watched.slow[4].end==1 && !native_adreno_watched.slow[4].detector_ms && !native_adreno_watched.slow[4].new_ms);
         a8.int0=0;cp.hangs={r->web.iova};CHECK(!send(r,r->web,&f));
         for(unsigned n=0;n<4;++n) {clock_us+=500000;a8.ib[0][0].reached=200+n;if(n==2)a8.int0=NAC_INT0_HANG;check(r,&h);}
         cp.hangs.clear();cpRun();check(r,&h);CHECK(native_adreno_watched.slow[5].detector_ms && native_adreno_watched.slow[5].why==1);
+        /* gr2c, gr2b's hangs 2 and 3: the bit comes within the job's first 500 ms, so its first check already reads it. Clear at the check before: new */
+        a8.int0=0;cp.hangs={r->web.iova};CHECK(!send(r,r->web,&f));clock_us+=500000;check(r,&h);cp.hangs.clear();cpRun();check(r,&h);
+        cp.hangs={r->web.iova};CHECK(!send(r,r->web,&f));a8.int0=NAC_INT0_HANG;
+        clock_us+=500000;a8.ib[0][0].reached=500;check(r,&h);CHECK(!native_adreno_watched.slow_count || native_adreno_watched.slow_count==6);
+        for(unsigned n=0;n<4;++n) {clock_us+=500000;a8.ib[0][0].reached=501+n;check(r,&h);}
+        cp.hangs.clear();cpRun();check(r,&h);
+        CHECK(native_adreno_watched.slow_count==7 && native_adreno_watched.slow[6].detector_ms>=500 && native_adreno_watched.slow[6].detector_ms<=600 && native_adreno_watched.slow[6].why==1);
+        a8.int0=0;
         /* quick jobs leave no row */
         const uint32_t rows=native_adreno_watched.slow_count;
         const unsigned w=a8.writes;for(unsigned n=0;n<10;++n) {CHECK(!send(r,r->web,&f));clock_us+=500000;check(r,&h);}
         CHECK(native_adreno_watched.slow_count==rows && a8.writes==w && !r->submit.slowLook());clean();
+    }
+    /* 5b. gr2c, the pure rule: the very first read ever is taken as old (as before); a refused read keeps what was known; after a recovery it is clear */
+    {
+        NacSlow s{};NacSlowRow o{};const uint32_t H=NAC_INT0_HANG;
+        auto job=[&](uint32_t fence,int ok,uint32_t first,uint32_t later)->uint32_t {
+            (void)nac_slow_step(&s,fence*1000000ull,fence,1,0,ok,first,&o);(void)nac_slow_step(&s,fence*1000000ull+500000,fence,1,0,1,later,&o);return s.row.detector_ms;};
+        CHECK(!job(1,1,H,H));CHECK(!job(2,1,H,H));CHECK(!job(3,1,0,0));CHECK(job(4,1,H,H)==500);CHECK(!job(5,1,H,H));
+        CHECK(!job(6,1,0,0));CHECK(!job(7,0,H,H));   /* its first read was refused: no base, not judged */
+        CHECK(!job(8,1,0,0));CHECK(job(9,1,H,H)==500);(void)nac_slow_end(&s,9600000,2,&o);CHECK(s.seen_ok && job(10,1,H,H)==500);
+        CHECK(!job(11,1,0,0));(void)nac_slow_end(&s,12000000,1,&o);CHECK(s.seen_ok && job(13,1,H,H)==500);
+    }
+    /* 5c. gr2c: from the start of the boot, before any healthy sample: the shadow rule decides by the detector alone, and nothing is written */
+    {
+        Rig *r=rig(1,0);phone(NAC_WATCH_CAPTURE|NAC_WATCH_SHADOW);bool h=false;
+        cp.hangs={r->bb.iova};CHECK(!send(r,r->bb,&f));clock_us+=500000;CHECK(!r->submit.hangCheck(&h));   /* a job that runs at a check: the bit is seen clear */
+        cp.hangs={r->web.iova};cpRun();CHECK(!send(r,r->web,&f));a8.int0=NAC_INT0_HANG;unsigned n=0;
+        for(h=false;n<12 && !h;++n) {clock_us+=500000;CHECK(!r->submit.hangCheck(&h));}
+        CHECK(h && !a8.writes && !native_adreno_watched.sample.done && r->submit.capture(&c) && c.ok);clean();CHECK(a8.writes);   /* the capture itself only after the hang is found */
+        CHECK(!r->submit.recover(reset,nullptr,&ringclock,&out) && native_adreno_watched.slow_count==1);
+        const NacSlowRow &s=native_adreno_watched.slow[0];
+        CHECK(s.fence==f && s.end==2 && s.why==1 && s.detector_ms && s.new_ms==s.detector_ms && s.new_ms<s.old_ms);
+    }
+    /* 5d. gr2c: BV's way to its place: the buffer from its start, and the state groups in force there */
+    {
+        Rig *r=rig(1,0);phone(NAC_WATCH_CAPTURE);uint32_t *w=words(r->web);const uint64_t base=r->web.iova,data=base+0x1000;
+        for(unsigned i=0;i<64;++i)w[0x1000/4+i]=0xc0de0000+i;
+        unsigned n=0;auto set=[&](std::vector<uint32_t> v) {w[n++]=seven(0x43,(uint32_t)v.size());for(uint32_t x:v)w[n++]=x;};
+        const uint32_t lo=(uint32_t)data;
+        set({6u<<24|4,lo,0});
+        set({1u<<18,0,0});                                                       /* all off */
+        set({2u<<24|7u<<20|5,lo,0, 3u<<24|1u<<20|40,lo+64,0, 40u<<24|4u<<20|2,lo+8,0, 9u<<24|3,0x7f000000,0});
+        w[n++]=four(0x9314,2);w[n++]=0x43;w[n++]=0x70438003;                      /* a register write whose payload looks like a packet */
+        set({3u<<24|1u<<17|4,lo,0});                                                /* group 3 off again */
+        const unsigned place=n;set({5u<<24|4,lo,0});for(unsigned i=0;i<200;++i)w[n++]=seven(0x10,0);
+        cp.hangs={base};CHECK(!send(r,r->web,&f) && ticks(r));
+        a8.ib[0][0]={base,1024,n};a8.ib[1][0]={base,1024,place};
+        CHECK(r->submit.capture(&c) && c.ok);clean();
+        CHECK(c.lead_base==base && c.lead_at==base && c.lead_n==place && !c.lead_unread && c.groups_known && !std::memcmp(c.lead,w,4*place));
+        unsigned on=0;for(auto &q:c.group)on+=q.set;
+        CHECK(on==3 && c.group[2].n==5 && c.group[2].word[4]==0xc0de0004 && !c.group[3].set && c.group[40].n==2 && c.group[40].word[0]==0xc0de0002 && c.group[9].unread && !c.group[9].n && !c.group[5].set);
+        /* further on: only the last words, and not from the start; one that fails to read is said */
+        a8.ib[1][0]={base,1024,place+150};CHECK(r->submit.capture(&c) && c.lead_n==NAC_LEAD && c.lead_at==base+4*(place+150-NAC_LEAD));
+        /* the deepest buffer wins; one that is not mapped is passed over */
+        a8.ib[1][1]={0x7f000000,64,9};CHECK(r->submit.capture(&c) && c.lead_base==base);
+        a8.ib[1][1]={data,64,4};CHECK(r->submit.capture(&c) && c.lead_base==data && c.lead_n==4 && !c.groups_known);
+        a8.ib[1][1]={data,64,0};a8.ib[1][0].reached=0;CHECK(r->submit.capture(&c) && !c.lead_at && !c.lead_n);
+        /* a group far longer than the room: cut, its real length is in the header */
+        n=0;set({7u<<24|300,lo,0});a8.ib[1][0]={base,1024,n};a8.ib[1][1]={};CHECK(r->submit.capture(&c) && c.group[7].n==NAC_GROUP_WORDS && (c.group[7].header&0xffff)==300);
+        CHECK(!r->submit.recover(reset,nullptr,&ringclock,&out));
     }
     /* 6. buffers: the real client code. Freed while a job runs: kept (asked, not unmapped); the address used again only after the job */
     {

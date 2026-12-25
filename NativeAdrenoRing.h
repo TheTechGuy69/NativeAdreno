@@ -49,6 +49,9 @@ enum NativeAdrenoRingFence {
     NativeAdrenoRingFenceArgument
 };
 enum : uint32_t {NativeAdrenoRingStallWords = 22};   /* NativeAdrenoRing::stallState */
+/* gr2c (UniXNU-amethyst PLAN-min-boots.md 15): the board's switch, 0 = as before; and the counts: framed submissions, those with a context entry,
+ * those that have it only because of the switch. */
+extern "C" {extern volatile uint32_t native_adreno_reset_every,native_adreno_resets[3];}
 class NativeAdrenoRing final {
     NativeAdrenoRingIo io_{};
     NativeAdrenoRingCache cache_{};
@@ -99,6 +102,8 @@ public:
     /* The next framed submission starts with the A7XX context entry of a6xx_set_pagetable() (BR/BV counters, on-chip
      * timestamps and resource table cleared between thread syncs); a new user client requests it, as Linux does per context. */
     void requestContextReset() {reset_pending_=true;}
+    /* gr2c: with native_adreno_reset_every set, every framed submission carries that context entry, not only the first one after a change of
+     * client. The packets, their order and the wait for the previous fence are the same as at a change of client. */
     /* The client whose submission comes next. A change of client is a context switch: as a6xx_set_pagetable() does whenever the
      * submitting context differs from the ring's last one, the next framed prologue carries the context entry. Turnip's BR/BV barriers
      * keep on-chip timestamps and counters that only that entry resets, so clients sharing the ring without it left one client's

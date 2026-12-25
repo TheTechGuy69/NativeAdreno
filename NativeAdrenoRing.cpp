@@ -6,6 +6,7 @@
 /* Called with each fence right after its submission is committed, when a board sets it (asteroids GpuPowerProbe times the GPU's work
  * per submission from it and the fence interrupt). Null otherwise. */
 extern "C" {void (*volatile native_adreno_ring_hook)(uint32_t fence);}
+extern "C" {volatile uint32_t native_adreno_reset_every,native_adreno_resets[3];}   /* gr2c */
 
 /* Values are taken from the pinned Linux source, not guessed:
  * drivers/gpu/drm/msm/registers/adreno/a6xx.xml (register offsets), and
@@ -472,7 +473,7 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
     if(!attached_ || poisoned_)return kIOReturnNotReady;
     if(!words || !word_count || word_count>SIZE_MAX/sizeof(uint32_t))return kIOReturnBadArgument;
     const uint32_t size_words=(uint32_t)(ring_bytes_/4),mask=size_words-1;
-    const bool reset=framed && reset_pending_,table=reset && table_pending_;
+    const bool changed=framed && reset_pending_,reset=changed || (framed && native_adreno_reset_every),table=changed && table_pending_;
     /* A plain (kernel) submission cannot carry the switch: a pending table waits for the next framed one. */
     const uint32_t extra=framed?RingPrologueWords+(reset?resetWords():0)+(table?RingTableWords:0)+RingFramedFenceWords:RingFenceWords;
     if(word_count>size_words-extra-8)return kIOReturnNoResources;
@@ -505,6 +506,11 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
     if(writeWptr(end))return kIOReturnIOError;
     next_=end;*fence=++seqno_;++submissions_;
     if(native_adreno_ring_hook)native_adreno_ring_hook(seqno_);
+    if(framed) {
+        native_adreno_resets[0]=native_adreno_resets[0]+1;
+        if(reset)native_adreno_resets[1]=native_adreno_resets[1]+1;
+        if(reset && !changed)native_adreno_resets[2]=native_adreno_resets[2]+1;
+    }
     if(reset)reset_pending_=false;
     if(table) {table_pending_=false;native_adreno_table_switches[0]=native_adreno_table_switches[0]+1;}
     return kIOReturnSuccess;
