@@ -860,7 +860,7 @@ bool NativeAdrenoSubmit::capture(NacCapture *o)
             const uint64_t back=reached-base<4*NAC_BACK?reached-base:4*NAC_BACK,room=(base+bytes-(reached-back))/4;
             w.first=reached-back;w.stop=(uint32_t)(back/4);
             const uint32_t n=room<NAC_WORDS?(uint32_t)room:NAC_WORDS;
-            if(!n || own->peekWordsUncached(w.first,w.word,n))continue;
+            if(!n || own->peekWordsUncached(w.first,w.word,n)) {w.unread=1;continue;}
             w.n=n;
         }
         w.ok=1;nac_find(w.word,w.n,w.stop<w.n?w.stop:w.n-1,&w.at,&w.before);

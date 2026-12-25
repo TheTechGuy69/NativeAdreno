@@ -106,6 +106,12 @@ int main()
             if(q.level>1)CHECK(!q.ok);
         }
         CHECK(shown);
+        /* 1a. gr2b: a buffer is mapped there but reading it fails (gr2 on the phone said "no buffer"): said, and never taken for a good window */
+        fixture.cache_fail_call=fixture.cache_calls+1;
+        {static NacCapture bad;CHECK(r->submit.capture(&bad));unsigned unread=0,none=0;
+         for(uint32_t i=0;i<bad.windows;++i) {const NacWindow &q=bad.window[i];unread+=q.unread;none+=q.pos.base && !q.ok && !q.unread;CHECK(!(q.ok && q.unread));}
+         CHECK(unread==1 && !none);}
+        fixture.cache_fail_call=0;clean();
         native_adreno_dram_read32=nullptr;
         /* 1b. the recovery: the killed job is counted, and its row says what each rule said */
         CHECK(!r->submit.recover(reset,nullptr,&ringclock,&out) && out.guilty==&r->web.vm && r->submit.stats().killed==1);
@@ -227,8 +233,8 @@ int main()
         auto add=[&](uint64_t ms,uint32_t kind,uint64_t handle,uint64_t iova,uint64_t page,const void *vm,uint32_t need,uint32_t done,uint32_t imported) {
             NacLife e{ms,handle,iova,4096,page,vm,need,done,kind,imported};nac_life_add(&l,&e);};
         add(5000,NAC_MAPPED,10,0x1000,0x70000,&job_vm,0,0,0);
-        add(9000,NAC_UNMAPPED,11,0x5000,0x71000,&job_vm,98,98,0);     /* shortly before the job */
         add(5000,NAC_UNMAPPED,9,0x9000,0x72000,&job_vm,90,90,0);      /* long before */
+        add(9000,NAC_UNMAPPED,11,0x5000,0x71000,&job_vm,98,98,0);     /* shortly before the job */
         add(10100,NAC_UNMAPPED,12,0x6000,0x73000,&job_vm,100,99,0);   /* too early */
         add(10200,NAC_UNMAPPED,13,0x7000,0x74000,&job_vm,100,100,0);  /* the job was over */
         add(10300,NAC_MAPPED,60,0x5000,0x75000,&job_vm,0,99,0);       /* the freed address again */
@@ -241,6 +247,16 @@ int main()
         NacLife at;CHECK(nac_life_at(&l,&job_vm,0x5010,&at) && at.handle==60 && nac_life_at(&l,&job_vm,0x7000,&at) && at.kind==NAC_UNMAPPED && !nac_life_at(&l,&job_vm,0x20000,&at));
         for(unsigned i=0;i<NAC_LIFE;++i)add(9500+i,NAC_MAPPED,20,0x30000,0x78000,&other,0,99,0);
         nac_life_view(&l,&j,&v);CHECK(!v.complete);
+        /* gr2b, hang 1 of gr2: 2908 events in its minute, 116 harmless frees just before it. All of them kept, and no class hides another */
+        static NacLifeLog m;l=m;
+        add(7900,NAC_MAPPED,20,0x30000,0x78000,&other,0,99,0);
+        for(unsigned i=0;i<116;++i)add(8500+i,NAC_UNMAPPED,21+i%20,0x100000+0x1000*i,0x90000+0x1000*i,&job_vm,98,98,0);
+        for(unsigned i=0;i<2700;++i)add(8700+i/3,NAC_MAPPED,20,0x30000,0x78000,&other,0,99,0);
+        for(unsigned i=0;i<44;++i)add(10100+i,NAC_FREE_ASKED,41,0x200000+0x1000*i,0,&job_vm,100,99,0);
+        for(unsigned i=0;i<4;++i)add(10200+i,NAC_MAPPED,70+i,0x300000+0x1000*i,0x200000+0x1000*i,&job_vm,0,99,0);
+        nac_life_view(&l,&j,&v);
+        CHECK(v.complete && v.total[NAC_L_BEFORE]==116 && v.total[NAC_L_ASKED]==44 && v.total[NAC_L_NEW]==4 && v.n==2*NAC_LIFE_EACH+4);
+        CHECK(v.cls[0]==NAC_L_BEFORE && v.row[0].iova==0x100000+0x1000*115 && v.cls[NAC_LIFE_EACH]==NAC_L_ASKED && v.cls[2*NAC_LIFE_EACH]==NAC_L_NEW && v.row[2*NAC_LIFE_EACH].handle==73);
     }
     /* 8. the packets: every header the kit makes is read back, broken parity is not */
     for(uint32_t op=0;op<128;++op)for(uint32_t n:{0u,1u,6u,300u}) {NacPacket p;const uint32_t h=seven(op,n);CHECK(nac_packet(h,&p) && p.type==7 && p.id==op && p.count==n && !nac_packet(h^(1u<<23),&p) && !nac_packet(h^(1u<<15),&p));}

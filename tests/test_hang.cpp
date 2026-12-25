@@ -10,7 +10,7 @@
 #define SMMU_BYTES 0x40000
 #define CB 0x22000
 IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out) {CHECK(out);*out={};return kIOReturnSuccess;}
-IOReturn NativeAdrenoMaintainOwnedPages(void *,size_t,NativeAdrenoCacheOperation) {return kIOReturnSuccess;}
+IOReturn NativeAdrenoMaintainOwnedPages(void *,size_t,NativeAdrenoCacheOperation) {return ++fixture.cache_calls==fixture.cache_fail_call?kIOReturnIOError:kIOReturnSuccess;}
 static const char *gSelf="";
 extern "C" void proc_selfname(char *b,int n) {std::snprintf(b,(size_t)n,"%s",gSelf);}
 

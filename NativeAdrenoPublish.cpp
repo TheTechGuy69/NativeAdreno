@@ -349,6 +349,12 @@ extern "C" bool native_adreno_healthy_look(uint32_t tries_ms)
     for(uint32_t i=0;i<=tries_ms;++i) {
         IOLockLock(g.lock);
         const bool looked=g.submit->healthyLook(&seen);
+        if(looked) {   /* gr2b: whose job it was */
+            NacSample &s=native_adreno_watched.sample;
+            const NativeAdrenoVm *vm=g.submit->jobVm(s.fence);
+            strlcpy(s.name,vm?native_adreno_vm_owner(vm):"?",sizeof s.name);
+            for(uint32_t i=gVmNamesUsed;i-->0;)if(gVmNames[i].vm==vm) {s.pid=gVmNames[i].pid;break;}
+        }
         IOLockUnlock(g.lock);
         if(looked)return true;
         IOSleep(1);
@@ -610,6 +616,7 @@ bool AGXDeviceUserClient::growViews(uint32_t token)
  * 3 the address space freed), [3] connections the retries finished, [4] connections pending now, [5] retries, [6] the oldest pending (s),
  * [7] the longest any connection was pending (s). */
 extern "C" {volatile uint32_t native_adreno_teardown[8];}
+extern "C" {volatile uint32_t native_adreno_close_ms[4];}   /* gr2b: closes, how long the last one held the lock, when it ended, the longest (ms) */
 static constexpr unsigned PendingMax=16;
 static AGXDeviceUserClient *gPending[PendingMax];
 static uint64_t gPendingSince[PendingMax];
@@ -644,7 +651,13 @@ IOReturn AGXDeviceUserClient::clientClose()
     AGXDeviceUserClient *mailbox=nullptr;
     if(gMailboxOwner==this) {mailbox=gMailboxOwner;gMailboxOwner=nullptr;}
     uint32_t step=0;
+    const uint64_t held=g.clock.now_us?g.clock.now_us(g.clock.cookie):0;   /* gr2b: how long a closing process keeps everybody else out of the driver */
     const IOReturn status=teardown(2000000,&step);
+    if(held) {
+        const uint64_t now=g.clock.now_us(g.clock.cookie);const uint32_t ms=(uint32_t)((now-held)/1000);
+        native_adreno_close_ms[0]=native_adreno_close_ms[0]+1;native_adreno_close_ms[1]=ms;native_adreno_close_ms[2]=(uint32_t)(now/1000);
+        if(ms>native_adreno_close_ms[3])native_adreno_close_ms[3]=ms;
+    }
     if(status) {
         native_adreno_teardown[0]=native_adreno_teardown[0]+1;native_adreno_teardown[1]=uint32_t(status);native_adreno_teardown[2]=step;
         bool queued=false;

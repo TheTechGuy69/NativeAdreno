@@ -145,8 +145,8 @@ struct NacLife {
     uint32_t need,done;                   /* frees and unmaps: the process's newest submission then, and the newest finished fence then */
     uint32_t kind,imported;               /* imported: an app's surface or no-copy buffer */
 };
-#define NAC_LIFE 512
-struct NacLifeLog {struct NacLife e[NAC_LIFE];uint32_t count;};
+#define NAC_LIFE 4096   /* gr2b: 512 did not reach back 2 s before hang 1 of gr2 (2908 events in that minute, 8915 in the busiest) */
+struct NacLifeLog {struct NacLife e[NAC_LIFE];uint32_t count;uint8_t cls[NAC_LIFE];};   /* cls: nac_life_view's own notes */
 static inline void nac_life_add(struct NacLifeLog *l,const struct NacLife *e) {l->e[l->count%NAC_LIFE]=*e;l->count=l->count+1;}
 static inline int nac_overlap(uint64_t a,uint64_t an,uint64_t b,uint64_t bn) {return a<b+bn && b<a+an;}
 /* What an event means for the stuck job, the worst first. */
@@ -172,25 +172,27 @@ static inline uint32_t nac_life_class(const struct NacLifeLog *l,uint32_t index,
     uint32_t c=e->vm==j->vm?NAC_L_NEW:NAC_L_NONE;
     for(uint32_t k=index;k-->first;) {   /* mapped while the job ran: over something the process gave up shortly before it or since? */
         const struct NacLife *u=&l->e[k%NAC_LIFE];
-        if(u->vm!=j->vm || u->kind!=NAC_UNMAPPED || u->ms+2000<j->sent_ms)continue;
+        if(u->ms+2000<j->sent_ms)break;   /* in order of time: nothing older counts */
+        if(u->vm!=j->vm || u->kind!=NAC_UNMAPPED)continue;
         if(u->page && u->page==e->page && !(u->imported && e->imported))return NAC_L_PAGE;
         if(e->vm==j->vm && nac_overlap(u->iova,u->bytes,e->iova,e->bytes))c=NAC_L_ADDRESS;
     }
     return c;
 }
-#define NAC_LIFE_ROWS 24
+#define NAC_LIFE_ROWS 48
+#define NAC_LIFE_EACH 8   /* rows per class (gr2b: 116 harmless frees had used up all 24 rows), the newest */
 struct NacLifeView {uint32_t n,total[NAC_L_CLASSES],complete;struct NacLife row[NAC_LIFE_ROWS];uint32_t cls[NAC_LIFE_ROWS];};   /* complete: the list reaches back 2 s before the job */
-static inline void nac_life_view(const struct NacLifeLog *l,const struct NacJobId *j,struct NacLifeView *v)
+static inline void nac_life_view(struct NacLifeLog *l,const struct NacJobId *j,struct NacLifeView *v)
 {
     memset(v,0,sizeof *v);
     const uint32_t first=l->count>NAC_LIFE?l->count-NAC_LIFE:0;
     v->complete=!first || l->e[first%NAC_LIFE].ms+2000<=j->sent_ms;
-    for(uint32_t want=1;want<NAC_L_CLASSES;++want)
-        for(uint32_t k=l->count;k-->first;) {
-            if(nac_life_class(l,k,j)!=want)continue;
-            ++v->total[want];
-            if(v->n<NAC_LIFE_ROWS) {v->row[v->n]=l->e[k%NAC_LIFE];v->cls[v->n++]=want;}
-        }
+    for(uint32_t k=first;k!=l->count;++k) {const uint32_t c=nac_life_class(l,k,j);l->cls[k%NAC_LIFE]=(uint8_t)c;if(c)++v->total[c];}
+    for(uint32_t want=1;want<NAC_L_CLASSES;++want) {
+        uint32_t shown=0;
+        for(uint32_t k=l->count;k-->first && shown<NAC_LIFE_EACH && shown<v->total[want];)
+            if(l->cls[k%NAC_LIFE]==want && v->n<NAC_LIFE_ROWS) {v->row[v->n]=l->e[k%NAC_LIFE];v->cls[v->n++]=want;++shown;}
+    }
 }
 /* The newest event over one address of one process: what is, or was, there. */
 static inline int nac_life_at(const struct NacLifeLog *l,const void *vm,uint64_t iova,struct NacLife *out)
@@ -207,7 +209,7 @@ static inline int nac_life_at(const struct NacLifeLog *l,const void *vm,uint64_t
 #define NAC_WORDS 48
 #define NAC_BACK 28
 #define NAC_WINDOWS 14   /* per pipe: the ring, then IB1..IB3 by the registers and by the debug words */
-struct NacWindow {uint32_t ok,pipe,level,source;struct NacPos pos;uint64_t first;uint32_t n,stop,word[NAC_WORDS];int32_t at,before;};   /* stop: the index in word[] the CP reached */
+struct NacWindow {uint32_t ok,unread,pipe,level,source;struct NacPos pos;uint64_t first;uint32_t n,stop,word[NAC_WORDS];int32_t at,before;};   /* stop: the index in word[] the CP reached; unread: a buffer is mapped there, reading it failed (not ok) */
 struct NacWaitFact {uint32_t window;struct NacWait w;uint32_t cpu,ram,over,live,late;uint64_t handle,base,bytes;uint32_t history;struct NacLife last;};   /* over: bit 0 by the CPU's value, bit 1 by RAM's */
 #define NAC_WAITS 4
 #define NAC_IBS 16
@@ -226,7 +228,7 @@ struct NacCapture {
 };
 
 /* ---- the healthy sample: ONE look at an ordinary job that has just started, at a fixed time of the boot, to prove the registers ---- */
-struct NacSample {uint32_t done,fence,by,left;uint64_t base;struct NacRegs regs;};   /* done: 1 right, 2 wrong, 3 the job ended first (not judged); by: bit 0 the registers, bit 1 the debug words: inside a job's buffers; bit 2: in another buffer of the process */
+struct NacSample {uint32_t done,fence,by,left;uint64_t base;struct NacRegs regs;uint32_t pid;char name[20];};   /* pid, name: whose job (native_adreno_healthy_look) */   /* done: 1 right, 2 wrong, 3 the job ended first (not judged); by: bit 0 the registers, bit 1 the debug words: inside a job's buffers; bit 2: in another buffer of the process */
 static inline void nac_sample_set(struct NacSample *s,const struct NacRegs *r,uint32_t inside,uint32_t fence,uint64_t base,int still_running)
 {
     if(s->done)return;
