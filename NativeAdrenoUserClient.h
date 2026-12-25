@@ -84,6 +84,7 @@ class NativeAdrenoUserClient final {
     size_t zombies_=0;
     const NativeAdrenoRingClock *clock_=nullptr;   /* dispatch()'s, for a map that must wait for a zombie at its address */
     bool fencePassed(uint32_t fence);
+    void noteLife(const Entry &,uint32_t kind);   /* gr2 */
     void reapZombies();
     IOReturn waitZombiesAt(uint64_t iova,uint64_t end);
     /* G7f-2a: a map that meets a zombie at its address returns kIOReturnBusy with the zombie's fence here instead of waiting inside the

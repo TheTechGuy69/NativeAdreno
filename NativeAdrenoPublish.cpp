@@ -102,10 +102,11 @@ struct NativeAdrenoClientText native_adreno_client_text[8];
 /* G8b-1 (amethyst PLAN-gpu-G8.md §13.7): per connection, the first non-zero status this driver answered (NativeAdrenoStatusLog.h); the board
  * probe prints the rows that changed in its next dump. Written under gStatusLock (noteStatus). */
 struct NativeAdrenoStatusLog native_adreno_status_log;
-/* G8b-1 (b0): which process each GPU address space belongs to (the first 32 user connections; an address space is never reused while its
+extern "C" int proc_selfpid(void);
+/* G8b-1 (b0): which process each GPU address space belongs to (the first 128 user connections; an address space is never reused while its
  * connection lives), so the stall snapshot's faulting job can be named. Written under g.lock at open; read by the board log only. */
-struct NativeAdrenoVmName {const void *vm; char name[20];};
-static struct NativeAdrenoVmName gVmNames[32];
+struct NativeAdrenoVmName {const void *vm; char name[20]; uint32_t pid,jobs;};   /* gr2: + the process id and its submissions */
+static struct NativeAdrenoVmName gVmNames[128];
 static uint32_t gVmNamesUsed;
 static IOLock *gStatusLock;   /* G8b-1: native_adreno_status_log's writers */
 
@@ -302,6 +303,45 @@ extern "C" IOReturn native_adreno_hang_restart(NativeAdrenoRestart restart,void 
     strlcpy(name,result.guilty?native_adreno_vm_owner(result.guilty):"-",20);
     IOLockUnlock(g.lock);
     return status;
+}
+/* gr2: jobs per process address space, and the process of one, for the board's rows. */
+extern "C" void native_adreno_note_job(const void *vm)
+{
+    for(uint32_t i=gVmNamesUsed;i-->0;)if(gVmNames[i].vm==vm) {
+        if(!gVmNames[i].jobs)gVmNames[i].pid=uint32_t(proc_selfpid());   /* the submitting process is the caller */
+        gVmNames[i].jobs=gVmNames[i].jobs+1;return;
+    }
+}
+extern "C" bool native_adreno_process_jobs(uint32_t index,char name[20],uint32_t *pid,uint32_t *jobs)
+{
+    if(index>=gVmNamesUsed)return false;
+    memcpy(name,gVmNames[index].name,20);name[19]=0;*pid=gVmNames[index].pid;*jobs=gVmNames[index].jobs;return true;
+}
+/* gr2: the capture of a hang the hangcheck found, called by the board right before native_adreno_hang_restart (which clears the fault record). Same
+ * lock and the same "still stuck?" check; changes nothing. False: nothing stuck any more, or the capture is switched off. */
+extern "C" bool native_adreno_hang_capture(NacCapture *out)
+{
+    if(!out || !g.published || !g.lock || !g.submit || !g.ring || g.submit->poisoned() || g.ring->poisoned())return false;
+    IOLockLock(g.lock);
+    uint32_t done=0;
+    bool ok=!g.ring->fenceValue(&done) && done<g.ring->lastSubmitted() && done==native_adreno_hang_fence && g.submit->capture(out);
+    if(ok) {
+        const NativeAdrenoVm *vm=g.submit->jobVm(out->fence);
+        strlcpy(out->name,vm?native_adreno_vm_owner(vm):"?",sizeof out->name);
+        for(uint32_t i=gVmNamesUsed;i-->0;)if(gVmNames[i].vm==vm) {out->pid=gVmNames[i].pid;break;}
+    }
+    IOLockUnlock(g.lock);
+    return ok;
+}
+/* gr2: the counts at one moment: submissions = completed + killed + outstanding, or the count is wrong (-879). */
+extern "C" bool native_adreno_job_counts(uint32_t out[4])
+{
+    if(!out || !g.published || !g.lock || !g.submit)return false;
+    IOLockLock(g.lock);
+    const NativeAdrenoSubmitStats s=g.submit->stats();
+    out[0]=s.submissions;out[1]=s.completed;out[2]=s.killed;out[3]=(uint32_t)g.submit->outstanding();
+    IOLockUnlock(g.lock);
+    return true;
 }
 /* GR-1b: the injection. op 1 arms it, 0 disarms it, 2 ends an injected wait from the CPU, 3 only reads. Returns NAH_OFF.. (NativeAdrenoHang.h)
  * after it, or -1 when it was refused; *fence: the injected submission's. */

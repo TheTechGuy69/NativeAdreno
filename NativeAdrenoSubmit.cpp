@@ -13,6 +13,8 @@ enum : uint32_t {SubmitIndirectBuffer=0x3f,SubmitIbWords=3,
 extern "C" {volatile uint32_t native_adreno_coherence[8];}
 /* IBs per submission: [0] submissions, [1] IBs, [2] the most in one, [3] submissions with more than 16 (one frame was several before). */
 extern "C" {volatile uint32_t native_adreno_recovery_on,native_adreno_alive[7],native_adreno_bans[3];}   /* GR-1b, NativeAdrenoSubmit.h */
+extern "C" {volatile uint32_t native_adreno_watch;struct NacIo native_adreno_capture_io;struct NacLifeLog native_adreno_life;struct NacWatch native_adreno_watched;}   /* gr2 */
+extern "C" void native_adreno_note_job(const void *vm) __attribute__((weak));   /* NativeAdrenoPublish.cpp: jobs per process */
 extern "C" const char *native_adreno_vm_owner(const void *vm) __attribute__((weak));   /* NativeAdrenoPublish.cpp; absent on the host */
 extern "C" {volatile uint32_t native_adreno_submit_ibs[4];}
 /* The submission (1-based count) at which the write-combine audit found a dirty IB line or failed; 0 = never. */
@@ -404,7 +406,9 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         native_adreno_busy[11]=0;
     }
     {   /* G8b-4: the queue as the snapshots see it, and the submits per process */
-        const uint64_t ms=clock && clock->now_us?clock->now_us(clock->cookie)/1000:0;
+        const uint64_t us=clock && clock->now_us?clock->now_us(clock->cookie):0,ms=us/1000;
+        job->tag=tag;job->since_us=us;
+        if(native_adreno_note_job)native_adreno_note_job(vm);
         const uint32_t slot=native_adreno_recent_count&15;
         native_adreno_recent[slot][0]=value;native_adreno_recent[slot][1]=tag;native_adreno_recent[slot][2]=ms;
         native_adreno_recent_count=native_adreno_recent_count+1;
@@ -636,6 +640,12 @@ IOReturn NativeAdrenoSubmit::releaseInjection()
 }
 IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
 {
+    const IOReturn status=oldHangCheck(hung);
+    if(!status && native_adreno_watch)watch(*hung);
+    return status;
+}
+IOReturn NativeAdrenoSubmit::oldHangCheck(bool *hung)
+{
     if(!hung)return kIOReturnBadArgument;*hung=false;
     if(!attached_ || poisoned_)return kIOReturnNotReady;
     const uint32_t last=ring_->lastSubmitted();
@@ -682,7 +692,12 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
     if(status)return poison();
     poisoned_=false;hang_fence_=hung;progress_retries_=0;still_checks_=0;busy_.active=0;
     if(injection_==NAH_INJECTED)injection_=NAH_OFF;
-    if(guilty) {status=release(*guilty);if(status)return status;}
+    if(guilty) {
+        NacSlowRow row;
+        if(native_adreno_watch && nac_slow_end(&slow_,native_adreno_vm_now_us?native_adreno_vm_now_us():0,2,&row))slowRow(row);
+        status=release(*guilty);if(status)return status;
+        ++stats_.killed;
+    }
     /* The GPU is idle after the restart's CP init: the CPU installs the kernel table, and each replayed job switches to its own. */
     if(table_mode_) {
         if(!write_table_ || write_table_(table_cookie_,vm_->ttbr0()))return poison();
@@ -719,6 +734,136 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
     }
     ++stats_.restarts;
     return kIOReturnSuccess;
+}
+/* gr2. Which of the job's buffers the CP is in: bit 0 by the IB1 registers, bit 1 by the SQE debug words; 0 neither. */
+uint32_t NativeAdrenoSubmit::insideJob(const Job &job,const NacRegs &r,uint64_t *base) const
+{
+    uint32_t by=0;
+    for(unsigned source=0;source<2;++source)for(unsigned p=0;p<2;++p) {
+        const NacPos at=nac_pos(&r.pipe[p],1,source);
+        for(size_t i=0;i+3<job.word_count;i+=4) {
+            const uint64_t iova=nac_u64(job.words+i+1),bytes=4ull*(job.words[i+3]&0xfffffu);
+            if(((job.words[i]>>16)&0x7f)==SubmitIndirectBuffer && at.base>=iova && at.base<iova+bytes) {by|=1u<<source;*base=at.base;}
+        }
+    }
+    return by;
+}
+void NativeAdrenoSubmit::slowRow(const NacSlowRow &row)
+{
+    NacWatch *w=&native_adreno_watched;
+    w->slow[w->slow_count%NAC_SLOW_ROWS]=row;w->slow_count=w->slow_count+1;
+    if(row.end==1 && row.new_ms)w->wrong=w->wrong+1;
+}
+void NativeAdrenoSubmit::watch(bool old_says)
+{
+    const NacIo *io=&native_adreno_capture_io;
+    const uint64_t now=native_adreno_vm_now_us?native_adreno_vm_now_us():0;
+    uint32_t done=0;
+    if(!now || ring_->fenceValue(&done))return;
+    const uint32_t last=ring_->lastSubmitted(),next=done<last?done+1:0;
+    Job *job=find(next);
+    NacRegs r{};bool have=false;
+    if(native_adreno_watch&NAC_WATCH_SHADOW) {
+        /* The detector's bit at every check; the position only from a job's second check on (it needs the selectors). */
+        uint32_t int0=0;const bool int_ok=next && io->read && !io->read(NAC_INT0,&int0);
+        if(next && next==slow_.fence) {(void)nac_read_regs(io,&r);have=true;}
+        NacSlowRow row;
+        if(nac_slow_step(&slow_,now,next,job?job->tag:0,old_says,int_ok,int0,have && r.ok,have?nac_position(&r):0,&row))slowRow(row);
+        if(have && r.aperture_back)native_adreno_watched.sample.aperture_bad=native_adreno_watched.sample.aperture_bad+1;
+    }
+    if((native_adreno_watch&NAC_WATCH_CAPTURE) && !native_adreno_watched.sample.done && job && job->vm) {
+        const bool counted=have && r.aperture_back;   /* above already */
+        if(!have)(void)nac_read_regs(io,&r);
+        uint64_t base=0;uint32_t after=0;
+        const uint32_t inside=r.ok?insideJob(*job,r,&base):0;
+        const bool running=!ring_->fenceValue(&after) && (int32_t)(after-next)<0;
+        NacRegs seen=r;if(counted)seen.aperture_back=0;
+        nac_sample_step(&native_adreno_watched.sample,&seen,inside,next,base,running);
+    }
+}
+bool NativeAdrenoSubmit::capture(NacCapture *o)
+{
+    if(!o)return false;
+    memset(o,0,sizeof *o);
+    if(!attached_ || poisoned_ || !(native_adreno_watch&NAC_WATCH_CAPTURE))return false;
+    const uint64_t now=native_adreno_vm_now_us?native_adreno_vm_now_us():0;
+    if(ring_->fenceValue(&o->done))return false;
+    o->last=ring_->lastSubmitted();
+    if(o->done>=o->last)return false;
+    o->fence=o->done+1;
+    const Job *job=find(o->fence);
+    /* The registers first: twice, 1 ms apart. The fault record is only read (endFault clears it later). */
+    const NacIo *io=&native_adreno_capture_io;
+    (void)nac_read_regs(io,&o->regs[0]);IODelay(1000);(void)nac_read_regs(io,&o->regs[1]);
+    const NativeAdrenoVm *const own=job && job->vm?job->vm:vm_;
+    o->fault_ok=!own->faultState(o->fault);
+    for(uint32_t f=o->fence;f && f<=o->last && o->jobs<NAC_JOBS;++f) {
+        const Job *j=find(f);auto &row=o->job[o->jobs++];
+        row.fence=f;row.tag=j?j->tag:0;row.ibs=j?(uint32_t)(j->word_count/4):0;row.age_ms=j && j->since_us && now>j->since_us?(uint32_t)((now-j->since_us)/1000):0;
+    }
+    for(uint32_t k=native_adreno_recent_count,n=0;k && n<16;++n) {   /* the newest submission before it */
+        const volatile uint64_t *r=native_adreno_recent[--k&15];
+        if((int32_t)((uint32_t)r[0]-o->fence)<0) {o->before_fence=(uint32_t)r[0];o->before_tag=r[1];break;}
+    }
+    if(job) {
+        o->tag=job->tag;o->age_ms=o->job[0].age_ms;o->vm=own;o->sent_ms=job->since_us/1000;
+        for(size_t i=0;i+3<job->word_count;i+=4) {
+            if(((job->words[i]>>16)&0x7f)!=SubmitIndirectBuffer)break;   /* the injected wait */
+            if(o->ib_count<NAC_IBS) {
+                auto &ib=o->ib[o->ib_count];ib.iova=nac_u64(job->words+i+1);ib.words=job->words[i+3]&0xfffffu;ib.live=own->handleAt(ib.iova)!=0;
+            }
+            ++o->ib_count;
+        }
+    }
+    /* The words where each pipe is: the ring, then every IB level, as the registers and as the debug words say. */
+    const NacRegs &r=o->regs[0];
+    for(unsigned p=0;r.ok && p<2;++p)for(unsigned level=0;level<4;++level)for(unsigned source=0;source<(level?2u:1u);++source) {
+        NacWindow &w=o->window[o->windows++];
+        w.pipe=p;w.level=level;w.source=source;w.at=w.before=-1;
+        if(!level) {
+            const uint32_t rptr=r.pipe[p].reg[p?2:0];
+            w.pos.reached=rptr;w.first=rptr-NAC_BACK;w.stop=NAC_BACK;
+            if(!ring_->peekRing(rptr-NAC_BACK,w.word,NAC_WORDS))continue;
+            w.n=NAC_WORDS;
+        } else {
+            w.pos=nac_pos(&r.pipe[p],level,source);
+            if(!w.pos.base || (w.pos.base&3))continue;
+            uint64_t handle=0,base=0,bytes=0;uint32_t owner=0;
+            const uint64_t reached=w.pos.base+4ull*w.pos.reached;
+            if(!own->mappingAt(w.pos.reached?reached-4:reached,   /* read to its end: the address after it may be no buffer */
+                &handle,&base,&bytes,&owner))continue;
+            const uint64_t back=reached-base<4*NAC_BACK?reached-base:4*NAC_BACK,room=(base+bytes-(reached-back))/4;
+            w.first=reached-back;w.stop=(uint32_t)(back/4);
+            const uint32_t n=room<NAC_WORDS?(uint32_t)room:NAC_WORDS;
+            if(!n || own->peekWordsUncached(w.first,w.word,n))continue;
+            w.n=n;
+        }
+        w.ok=1;nac_find(w.word,w.n,w.stop<w.n?w.stop:w.n-1,&w.at,&w.before);
+        /* A wait there, or right before: the CP has read past a packet it still works on. */
+        NacWait wait;
+        if(!nac_wait(w.word,w.n,w.at,&wait) && !nac_wait(w.word,w.n,w.before,&wait))continue;
+        bool known=false;
+        for(uint32_t i=0;i<o->waits;++i)if(!memcmp(&o->wait[i].w,&wait,sizeof wait))known=true;
+        if(known || o->waits>=NAC_WAITS)continue;
+        NacWaitFact &f=o->wait[o->waits++];
+        f.window=o->windows-1;f.w=wait;f.cpu=f.ram=0xffffffffu;
+        if(wait.kind==2)continue;
+        uint32_t map_owner=0;
+        f.live=own->mappingAt(wait.at,&f.handle,&f.base,&f.bytes,&map_owner);
+        if(!f.live && ring_->peekFence(wait.at,&f.cpu)) {   /* the driver's own fence page: no process buffer */
+            f.live=2;f.over=nac_wait_over(&wait,f.cpu)?1u:0u;
+        } else if(f.live) {
+            f.late=job && f.handle>=job->vm_next;
+            if(!own->sampleWord(wait.at,&f.cpu,&f.ram))f.over=(nac_wait_over(&wait,f.cpu)?1u:0u)|(nac_wait_over(&wait,f.ram)?2u:0u);
+        }
+        f.history=(uint32_t)nac_life_at(&native_adreno_life,own,wait.at,&f.last);
+    }
+    if(job) {
+        const NacJobId id{own,o->fence,job->vm_next,job->since_us/1000};
+        nac_life_view(&native_adreno_life,&id,&o->life);
+    }
+    o->ok=r.ok && job;
+    return true;
 }
 /* G8b-4: what the GPU's turns look like now, for the overdue-swap row (NativeGOPPresenter.cpp) and -816 (AmethystGpuLive.cpp). part 0: the
  * owner, the drain running, the waiters, the display's last submit, the fences; part 1: the jobs of the last 16 submissions not done yet

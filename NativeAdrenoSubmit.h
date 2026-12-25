@@ -6,6 +6,7 @@
 #include "NativeAdrenoBusy.h"
 #include "NativeAdrenoTurn.h"
 #include "NativeAdrenoHang.h"
+#include "NativeAdrenoCapture.h"
 
 /* IBs of one submission: a whole frame, so the ring prologue (cache flush, idle wait, thread switch) runs once per frame. */
 enum : size_t {NativeAdrenoSubmitMaxBuffers=128};
@@ -36,10 +37,14 @@ extern "C" volatile uint32_t native_adreno_recovery_on;
 extern "C" volatile uint32_t native_adreno_alive[7];
 /* [0] clients banned, [1] hung jobs of a client that is not banned, [2] Busy answers that were real errors without the recovery. */
 extern "C" volatile uint32_t native_adreno_bans[3];
+/* gr2 (NativeAdrenoCapture.h): NAC_WATCH_* bits; 0 (default): no register is read or written for it, no list is kept. */
+extern "C" volatile uint32_t native_adreno_watch;
+extern "C" {extern struct NacIo native_adreno_capture_io;extern struct NacLifeLog native_adreno_life;extern struct NacWatch native_adreno_watched;}
 /* Each client's queues are one range of the shared queue space: client n owns [n << 32, (n + 1) << 32). */
 enum : uint64_t {NativeAdrenoQueueRange=UINT64_C(1)<<32};
 struct NativeAdrenoSubmitStats {
     uint32_t submissions,completed,timeouts,poisoned_jobs,hangs,restarts;
+    uint32_t killed;   /* gr2: jobs the recovery dropped: neither completed nor outstanding. submissions = completed + killed + outstanding */
     size_t references_held,references_retired,peak_jobs;
 };
 /* Kernel-side execbuf: turns validated indirect buffers into one ring
@@ -64,6 +69,7 @@ class NativeAdrenoSubmit final {
         uint64_t vm_next=0;   /* NativeAdrenoVm::nextHandle() at submission: a mapping with a handle from it on came later */
         NativeAdrenoVm *vm=nullptr;   /* the GPU address space (process page table) the job's buffers belong to */
         uint32_t context=0;           /* the ring context it ran in (NativeAdrenoRing::useContext) */
+        uint64_t tag=0,since_us=0;    /* gr2: who sent it and when (the submit's clock) */
         size_t word_count=0;          /* its ring words (the IB packets), kept to replay it after a GPU restart */
         uint32_t words[NativeAdrenoSubmitMaxBuffers*4+NAH_WAIT_WORDS]{};
     };
@@ -78,6 +84,11 @@ class NativeAdrenoSubmit final {
     uint32_t hang_fence_=0,progress_retries_=0,last_cp_[6]{};
     uint32_t still_checks_=0;   /* checks in a row with the fence unchanged, work pending and the CP state not moving */
     bool madeProgress();
+    IOReturn oldHangCheck(bool *hung);
+    NacSlow slow_{};
+    void watch(bool old_says);   /* gr2: the slow-job rows and the healthy sample, after each hang check */
+    void slowRow(const NacSlowRow &);
+    uint32_t insideJob(const Job &,const NacRegs &,uint64_t *base) const;
     NativeAdrenoVm *vm_=nullptr;   /* the default VM: the kernel's table, installed at bring-up */
     /* Page table switching between processes: mode 0 none (one table for everything), 1 the CPU writes TTBR0 while the GPU is idle,
      * 2 the CP switches in the ring (CP_SMMU_TABLE_UPDATE). table_vm_ is the VM whose table the GPU runs after the queued work. */
@@ -149,6 +160,10 @@ public:
      * most DRM_MSM_HANGCHECK_PROGRESS_RETRIES (3) checks in a row on one fence). A hang needs NativeAdrenoHangChecks checks in a row with the
      * fence unchanged, work pending and the CP state not moving (2 s at 500 ms; G7f-1c decision 3). */
     IOReturn hangCheck(bool *hung);
+    /* gr2: everything about the job on the hung fence, before the recovery touches it. Reads only, but for the two selectors (NativeAdrenoCapture.h).
+     * False: no unfinished job. */
+    bool capture(NacCapture *out);
+    const NativeAdrenoVm *jobVm(uint32_t fence) {const Job *job=find(fence);return job?job->vm:nullptr;}
     uint32_t hangStill() const {return still_checks_;}
     /* msm's recover_worker: the job on the hung fence is the guilty one (its VM is marked, NativeAdrenoVm::noteHang), the ring fence
      * moves past it, restart resets the GPU, the guilty job is retired, then every later job is submitted again with its own fence

@@ -151,6 +151,20 @@ public:
      * CP_IB1_REM_SIZE, CP_IB2_BASE (lo, hi), CP_IB2_REM_SIZE, CP_BV_RB_RPTR, CP_BV_IB1_BASE lo, CP_BV_IB1_REM_SIZE,
      * CP_BV_IB2_REM_SIZE. Never writes a register; a failed read is poison. */
     IOReturn stallState(uint32_t *out);
+    /* gr2: a word of the fence page (the CP's fences, the injected wait's word) as the CPU sees it. Reads memory only. */
+    bool peekFence(uint64_t iova,uint32_t *out) const
+    {
+        if(!fence_ || !attached_ || (iova&3) || iova<fence_iova_ || iova-fence_iova_>=fence_bytes_)return false;
+        *out=fence_[(iova-fence_iova_)/4];return true;
+    }
+    /* gr2: count ring words from index first (it wraps), as the kernel wrote them. Reads memory only. */
+    bool peekRing(uint32_t first,uint32_t *out,uint32_t count) const
+    {
+        if(!ring_ || !attached_)return false;
+        const uint32_t mask=(uint32_t)(ring_bytes_/4-1);
+        for(uint32_t i=0;i<count;++i)out[i]=ring_[(first+i)&mask];
+        return true;
+    }
     /* Writes CP_RB_WPTR again with the value already published: for a CP that went idle with work in the ring (a lost write pointer
      * notification); harmless when the CP already saw it. */
     IOReturn kick();

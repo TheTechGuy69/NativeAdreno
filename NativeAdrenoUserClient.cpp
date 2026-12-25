@@ -45,6 +45,17 @@ NativeAdrenoUserClient::Entry *NativeAdrenoUserClient::find(uint64_t handle)
     Entry &entry=at(index);
     return entry.used && entry.handle==handle?&entry:nullptr;
 }
+/* gr2 (NativeAdrenoCapture.h): one line of the buffers' history; only while the board asked for the capture. Under the driver's lock, as every caller. */
+void NativeAdrenoUserClient::noteLife(const Entry &entry,uint32_t kind)
+{
+    if(!(native_adreno_watch&NAC_WATCH_CAPTURE))return;
+    NacLife e{};
+    e.ms=native_adreno_vm_now_us?native_adreno_vm_now_us()/1000:0;e.handle=entry.mapped;e.iova=entry.iova;e.bytes=entry.memory.bytes();
+    e.page=entry.memory.spanCount()?entry.memory.spans()[0].physical:0;e.vm=vm_;e.need=entry.zombie?entry.free_fence:last_fence_;
+    if(ring_->fenceValue(&e.done))e.done=ring_->completedFence();
+    e.kind=kind;e.imported=entry.imported;
+    nac_life_add(&native_adreno_life,&e);
+}
 /* A new live entry with a handle: counted and findable. */
 void NativeAdrenoUserClient::publish(Entry &entry)
 {
@@ -381,6 +392,7 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
     vm_->setOwner(0);
     if(status)return status;
     entry->mapped=handle;entry->iova=request->iova;entry->mapped_state=true;
+    noteLife(*entry,NAC_MAPPED);
     if(end>window_peak_)window_peak_=end;
     if(window_bytes_ && window_peak_>window_start_)clientStats(stats_slot_)[5]=(uint32_t)((window_peak_-window_start_)>>20);
     reply->iova=request->iova;
@@ -410,6 +422,7 @@ void NativeAdrenoUserClient::reapZombies()
         if(!retired) {submit_->retireCompleted();retired=true;}
         if(entry.mapped_state) {
             if(vm_->unmap(entry.mapped)) {native_adreno_deferred_frees[4]=native_adreno_deferred_frees[4]+1;continue;}
+            noteLife(entry,NAC_UNMAPPED);
             entry.mapped_state=false;entry.mapped=0;entry.iova=0;
         }
         if(entry.memory.release()) {native_adreno_deferred_frees[4]=native_adreno_deferred_frees[4]+1;continue;}
@@ -510,6 +523,7 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
     if(entry->mapped_state && last_fence_ && !fencePassed(last_fence_)) {
         index_.erase(entry->handle);
         entry->zombie=true;entry->free_fence=last_fence_;++zombies_;
+        noteLife(*entry,NAC_FREE_ASKED);
         native_adreno_deferred_frees[0]=native_adreno_deferred_frees[0]+1;
         native_adreno_deferred_frees[3]=native_adreno_deferred_frees[3]+1;
         return kIOReturnSuccess;
@@ -521,6 +535,7 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
         const IOReturn unmap=vm_->unmap(entry->mapped);
         native_adreno_trace_stage=4;
         if(unmap) {noteFreeRefused(entry->imported,entry->handle,unmap);return unmap;}
+        noteLife(*entry,NAC_UNMAPPED);
         entry->mapped_state=false;entry->mapped=0;entry->iova=0;
     }
     const IOReturn release=entry->memory.release();
