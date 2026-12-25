@@ -9,7 +9,7 @@
 enum : uint32_t {NAC_WATCH_CAPTURE=1u,NAC_WATCH_SHADOW=2u};   /* native_adreno_watch */
 /* The board's register access for the capture: every read and write goes through its own allow list. Nonzero: refused, nothing touched. */
 struct NacIo {int (*read)(uint32_t reg,uint32_t *value);int (*write)(uint32_t reg,uint32_t value);};
-enum : uint32_t {NAC_APERTURE=0x081c,NAC_DBG_ADDR=0x08f8,NAC_DBG_DATA=0x08f9,NAC_INT0=0x006a,NAC_INT0_HANG=1u<<23,NAC_DBG_FIRST=0x7005,NAC_DBG_LAST=0x7010};
+enum : uint32_t {NAC_APERTURE=0x081c,NAC_DBG_ADDR=0x08f8,NAC_DBG_DATA=0x08f9,NAC_INT0=0x006a,NAC_INT0_HANG=1u<<23,NAC_ASLEEP=0xdeafbeadu,NAC_DBG_FIRST=0x7005,NAC_DBG_LAST=0x7010};
 static const uint32_t nac_aperture_of[2]={0x1000u,0x2000u};   /* BR, BV (CP_APERTURE_CNTL_HOST PIPEID, bits 12-15) */
 /* The registers outside a pipe, then the ones read once per pipe behind the aperture. The board's read list is exactly these plus DBG_DATA and the
  * aperture itself. */
@@ -21,28 +21,34 @@ static const uint32_t nac_pipe_regs[NAC_PIPES]={0x0806,0x0807,0x080a,0x08b3,0x08
     0x0918,0x0919,0x091a,0x091b,0x0921,0x0922,0x0923};                                             /* ROQ left RB, IB1..IB3; ROQ status IB1..IB3 */
 static const uint32_t nac_status_reg[2]={0x001a,0x001c};   /* RBBM_GFX_BR_STATUS, _BV_STATUS */
 struct NacPipe {uint32_t status,reg[NAC_PIPES],dbg[NAC_DBG_LAST-NAC_DBG_FIRST+1];};
-struct NacRegs {uint32_t ok,refused,global[NAC_GLOBALS];struct NacPipe pipe[2];uint32_t aperture_back;};   /* refused: the register the board refused, 0 none */
-/* Everything once; the two selectors are put back to 0 whatever happened, and the aperture is read back (nonzero: not put back, -876). */
-static inline int nac_read_regs(const struct NacIo *io,struct NacRegs *r)
+/* refused: the register the board refused, 0 none. aperture_old: what the pipe choice was before; left: 1 = it (or the debug choice) was not put back. */
+struct NacRegs {uint32_t ok,refused,global[NAC_GLOBALS];struct NacPipe pipe[2];uint32_t aperture_old,aperture_back,left,debug;};
+/* One look: everything once, then the selectors get their old values back whatever happened. debug 0: without the debug words (3 writes in all:
+ * BR, BV, the old value); 1: with them. Called only from native_adreno_healthy_look, _slow_look and _hang_capture, never from the hang check. */
+static inline int nac_read_regs(const struct NacIo *io,struct NacRegs *r,int debug)
 {
-    memset(r,0,sizeof *r);
+    memset(r,0,sizeof *r);r->debug=debug!=0;
     if(!io || !io->read || !io->write)return 0;
     uint32_t bad=0;
     for(unsigned i=0;i<NAC_GLOBALS && !bad;++i)if(io->read(nac_global_regs[i],&r->global[i]))bad=nac_global_regs[i];
     for(unsigned p=0;p<2 && !bad;++p)if(io->read(nac_status_reg[p],&r->pipe[p].status))bad=nac_status_reg[p];
+    if(!bad && (io->read(NAC_APERTURE,&r->aperture_old) || r->aperture_old==NAC_ASLEEP))bad=NAC_APERTURE;   /* no old value, no write */
     bool touched=false;
     for(unsigned p=0;p<2 && !bad;++p) {
         struct NacPipe *q=&r->pipe[p];
         if(io->write(NAC_APERTURE,nac_aperture_of[p])) {bad=NAC_APERTURE;break;}
         touched=true;
         for(unsigned i=0;i<NAC_PIPES && !bad;++i)if(io->read(nac_pipe_regs[i],&q->reg[i]))bad=nac_pipe_regs[i];
+        if(!debug || bad)continue;
+        uint32_t old=0,back=0;
+        if(io->read(NAC_DBG_ADDR,&old) || old==NAC_ASLEEP) {bad=NAC_DBG_ADDR;continue;}
         for(uint32_t d=NAC_DBG_FIRST;d<=NAC_DBG_LAST && !bad;++d)
             if(io->write(NAC_DBG_ADDR,d) || io->read(NAC_DBG_DATA,&q->dbg[d-NAC_DBG_FIRST]))bad=NAC_DBG_ADDR;
-        if(io->write(NAC_DBG_ADDR,0) && !bad)bad=NAC_DBG_ADDR;
+        if(io->write(NAC_DBG_ADDR,old) || io->read(NAC_DBG_ADDR,&back) || back!=old)r->left=1;
     }
     if(touched) {
-        const int w=io->write(NAC_APERTURE,0);
-        if(io->read(NAC_APERTURE,&r->aperture_back) || w)r->aperture_back=0xffffffffu;
+        const int w=io->write(NAC_APERTURE,r->aperture_old);
+        if(io->read(NAC_APERTURE,&r->aperture_back) || w || r->aperture_back!=r->aperture_old)r->left=1;
     }
     r->refused=bad;r->ok=!bad;
     return !bad;
@@ -219,24 +225,20 @@ struct NacCapture {
     struct NacLifeView life;
 };
 
-/* ---- the healthy sample: one ordinary running job, to prove the registers ---- */
-#define NAC_SAMPLE_WRONG 20u   /* readings of a job that was certainly still running, none of them inside its buffers: the registers are wrong */
-struct NacSample {uint32_t done,running,tries,refused,fence,by,aperture_bad;uint64_t base;struct NacRegs regs;};   /* done: 1 right, 2 wrong; by: bit 0 the registers, bit 1 the debug words */
-static inline void nac_sample_step(struct NacSample *s,const struct NacRegs *r,uint32_t inside,uint32_t fence,uint64_t base,int still_running)
+/* ---- the healthy sample: ONE look at an ordinary job that has just started, at a fixed time of the boot, to prove the registers ---- */
+struct NacSample {uint32_t done,fence,by,left;uint64_t base;struct NacRegs regs;};   /* done: 1 right, 2 wrong, 3 the job ended first (not judged); by: bit 0 the registers, bit 1 the debug words: inside a job's buffers; bit 2: in another buffer of the process */
+static inline void nac_sample_set(struct NacSample *s,const struct NacRegs *r,uint32_t inside,uint32_t fence,uint64_t base,int still_running)
 {
     if(s->done)return;
-    ++s->tries;
-    if(r->aperture_back)++s->aperture_bad;
-    if(!r->ok) {s->refused=r->refused;if(++s->running>=NAC_SAMPLE_WRONG)s->done=2;s->regs=*r;return;}
-    if(inside) {s->done=1;s->by=inside;s->fence=fence;s->base=base;s->regs=*r;return;}
-    if(!still_running)return;
-    s->regs=*r;s->fence=fence;
-    if(++s->running>=NAC_SAMPLE_WRONG)s->done=2;
+    s->regs=*r;s->fence=fence;s->by=inside;s->base=base;s->left=r->left;
+    s->done=!r->ok?3u:inside?1u:still_running?2u:3u;
 }
 
 /* ---- the new hang rule beside the old one ---- */
 #define NAC_SLOW_CHECKS 3u          /* a row for a job seen unfinished at this many checks (500 ms apart) */
-#define NAC_STILL_CHECKS 4u
+#define NAC_LOOK_CHECKS 2u          /* looks (selector writes) only from this check on: the job is at least 0.5 s old */
+#define NAC_STILL_LOOKS 4u          /* the same place at so many looks (the board leaves 400 ms between them) */
+#define NAC_LOOKS_MAX 30u           /* looks at one job */
 #define NAC_LIMIT_US 10000000u
 struct NacSlowRow {uint32_t fence;uint64_t tag;uint32_t ms,old_ms,new_ms,why,detector_ms,still_ms,moved,reads,unread,end;};   /* *_ms: 0 = never said so; why: 1 detector, 2 not moving, 3 limit; end: 1 finished, 2 killed */
 struct NacSlow {uint32_t fence,checks,still,int_base,base_ok,have_pos;uint64_t tag,since_us,pos;struct NacSlowRow row;};
@@ -249,9 +251,15 @@ static inline int nac_slow_end(struct NacSlow *s,uint64_t now,uint32_t end,struc
     memset(s,0,sizeof *s);
     return row;
 }
-/* One check. fence: the oldest unfinished job (0 none), old_says: the old rule called it hung at this check, int_ok/int0: the detector's bit (kept
- * from before the job: only a new one counts, nothing clears it), pos_ok/pos: nac_position. 1: *out is the row of the job that ended before this one. */
-static inline int nac_slow_step(struct NacSlow *s,uint64_t now,uint32_t fence,uint64_t tag,int old_says,int int_ok,uint32_t int0,int pos_ok,uint64_t pos,struct NacSlowRow *out)
+static inline void nac_slow_decide(struct NacSlow *s,uint64_t now)
+{
+    if(s->row.new_ms)return;
+    const uint32_t why=s->row.detector_ms?1u:s->row.still_ms?2u:now-s->since_us>=NAC_LIMIT_US?3u:0u;
+    if(why) {s->row.new_ms=nac_ms(s->since_us,now);s->row.why=why;}
+}
+/* One hang check: reads only. fence: the oldest unfinished job (0 none), old_says: the old rule called it hung at this check, int_ok/int0: the
+ * detector's bit (kept from before the job: only a new one counts, nothing clears it). 1: *out is the row of the job that ended before this one. */
+static inline int nac_slow_step(struct NacSlow *s,uint64_t now,uint32_t fence,uint64_t tag,int old_says,int int_ok,uint32_t int0,struct NacSlowRow *out)
 {
     int row=0;
     if(fence!=s->fence) {
@@ -262,23 +270,27 @@ static inline int nac_slow_step(struct NacSlow *s,uint64_t now,uint32_t fence,ui
     }
     if(!fence)return 0;
     ++s->checks;
-    const uint32_t ms=nac_ms(s->since_us,now);
-    if(int_ok && s->base_ok && !s->int_base && (int0&NAC_INT0_HANG) && !s->row.detector_ms)s->row.detector_ms=ms;
-    if(pos_ok) {
-        ++s->row.reads;
-        if(s->have_pos && s->pos==pos) {if(++s->still>=NAC_STILL_CHECKS && !s->row.still_ms)s->row.still_ms=ms;}
-        else {if(s->have_pos)++s->row.moved;s->still=1;}
-        s->pos=pos;s->have_pos=1;
-    } else ++s->row.unread;
-    if(old_says && !s->row.old_ms)s->row.old_ms=ms;
-    if(!s->row.new_ms) {
-        const uint32_t why=s->row.detector_ms?1u:s->row.still_ms?2u:now-s->since_us>=NAC_LIMIT_US?3u:0u;
-        if(why) {s->row.new_ms=ms;s->row.why=why;}
-    }
+    if(int_ok && s->base_ok && !s->int_base && (int0&NAC_INT0_HANG) && !s->row.detector_ms)s->row.detector_ms=nac_ms(s->since_us,now);
+    if(old_says && !s->row.old_ms)s->row.old_ms=nac_ms(s->since_us,now);
+    nac_slow_decide(s,now);
     return row;
+}
+/* The job a look is wanted for: slow already, and the new rule has not decided yet. 0: none. */
+static inline uint32_t nac_slow_wants(const struct NacSlow *s)
+{
+    return s->fence && s->checks>=NAC_LOOK_CHECKS && !s->row.new_ms && s->row.reads+s->row.unread<NAC_LOOKS_MAX?s->fence:0;
+}
+static inline void nac_slow_look(struct NacSlow *s,uint64_t now,int pos_ok,uint64_t pos)
+{
+    if(!pos_ok) {++s->row.unread;return;}
+    ++s->row.reads;
+    if(s->have_pos && s->pos==pos) {if(++s->still>=NAC_STILL_LOOKS && !s->row.still_ms)s->row.still_ms=nac_ms(s->since_us,now);}
+    else {if(s->have_pos)++s->row.moved;s->still=1;}
+    s->pos=pos;s->have_pos=1;
+    nac_slow_decide(s,now);
 }
 #define NAC_SLOW_ROWS 32
 /* What the board prints (memory reads only): the sample, and the rows of ended slow jobs (count: all of them; [i % NAC_SLOW_ROWS]). wrong: jobs the
  * new rule called hung that then finished by themselves (-878). */
-struct NacWatch {struct NacSample sample;struct NacSlowRow slow[NAC_SLOW_ROWS];uint32_t slow_count,wrong;};
+struct NacWatch {struct NacSample sample;struct NacSlowRow slow[NAC_SLOW_ROWS];uint32_t slow_count,wrong,look_fence,looks,left;};   /* look_fence: the slow job a look is wanted for; left: looks whose selectors were not put back */
 #endif

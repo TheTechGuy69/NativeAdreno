@@ -333,6 +333,28 @@ extern "C" bool native_adreno_hang_capture(NacCapture *out)
     IOLockUnlock(g.lock);
     return ok;
 }
+/* gr2: the board's looks (it prints and flushes a row before each). Under the lock; false: nothing touched. */
+extern "C" bool native_adreno_slow_look(void)
+{
+    if(!g.published || !g.lock || !g.submit || g.submit->poisoned())return false;
+    IOLockLock(g.lock);
+    const bool looked=g.submit->slowLook();
+    IOLockUnlock(g.lock);
+    return looked;
+}
+extern "C" bool native_adreno_healthy_look(uint32_t tries_ms)
+{
+    if(!g.published || !g.lock || !g.submit || g.submit->poisoned())return false;
+    uint32_t seen=0;
+    for(uint32_t i=0;i<=tries_ms;++i) {
+        IOLockLock(g.lock);
+        const bool looked=g.submit->healthyLook(&seen);
+        IOLockUnlock(g.lock);
+        if(looked)return true;
+        IOSleep(1);
+    }
+    return false;
+}
 /* gr2: the counts at one moment: submissions = completed + killed + outstanding, or the count is wrong (-879). */
 extern "C" bool native_adreno_job_counts(uint32_t out[4])
 {

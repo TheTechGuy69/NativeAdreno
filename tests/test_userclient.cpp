@@ -23,6 +23,7 @@ static uint32_t mmio[SMMU_BYTES/4];
 static struct {unsigned calls,fail_call,after;} mf;
 static ArmSmmu4KIo smmuio;
 static ArmSmmu4KStreamState streams;
+extern "C" volatile uint32_t native_adreno_deferred_frees[6],native_adreno_import_policy;
 static ArmSmmu4KStream routes[2]={{2,0},{4,1}};
 static ArmSmmu4KStreamResult route_result;
 static ArmSmmu4KContextConfig context;
@@ -152,7 +153,13 @@ int main()
         CHECK(ringmem[38]==0x800000 && ringmem[39]==0 && ringmem[40]==256);
         CHECK(p.execbuf.stats().references_held==1);
         NativeAdrenoAbiBoFree released{allocated.handle};
-        CHECK(p.client.freeBo(&released)==kIOReturnBusy); /* job outstanding */
+        {   /* a job outstanding: the free is taken, the handle goes, the memory stays mapped until the job is over (26c1da7) */
+            NativeAdrenoAbiBoAlloc a2{4096,12,1};NativeAdrenoAbiBoAllocReply r2{};CHECK(p.client.allocBo(&a2,&r2)==kIOReturnSuccess);
+            NativeAdrenoAbiBoMap m2{r2.handle,0x804000,3,0,2,0};NativeAdrenoAbiBoMapReply d2{};CHECK(p.client.mapBo(&m2,&d2)==kIOReturnSuccess);
+            NativeAdrenoAbiBoFree f2{r2.handle};const uint32_t waiting=native_adreno_deferred_frees[3];
+            CHECK(p.client.freeBo(&f2)==kIOReturnSuccess && native_adreno_deferred_frees[3]==waiting+1 && p.vm.handleAt(0x804000));
+            CHECK(p.client.freeBo(&f2)==kIOReturnBadArgument);
+        }
         NativeAdrenoAbiWaitFence wait{1,0};
         CHECK(p.client.waitFence(&wait,&ringclock)==kIOReturnTimeout);
         CHECK(p.execbuf.outstanding()==1);
@@ -218,7 +225,9 @@ int main()
         const unsigned physical=fixture.physical_calls;
         CHECK(p.client.mapBo(&map,&mapped)==kIOReturnSuccess && mapped.iova==0x808000);
         CHECK(fixture.physical_calls==physical+4);   /* published at map, one call per scattered span */
-        /* A submission maintains the imported pages before it starts and again when its job is released after completion. */
+        /* With the import policy off a submission maintains the GPU-written imported pages before it starts and again when its job is released
+         * after completion; with it on (the default, 1139088) it does neither: they were cleaned when mapped. */
+        native_adreno_import_policy=0;
         NativeAdrenoAbiBoAlloc ib_alloc{4096,12,1};NativeAdrenoAbiBoAllocReply ib{};
         CHECK(p.client.allocBo(&ib_alloc,&ib)==kIOReturnSuccess);
         NativeAdrenoAbiBoMap ib_map{ib.handle,0x800000,3,0,2,0};NativeAdrenoAbiBoMapReply ib_mapped{};
@@ -232,6 +241,10 @@ int main()
         NativeAdrenoAbiWaitFence wait{reply.fence,UINT64_C(1000000)};
         CHECK(p.client.waitFence(&wait,&ringclock)==kIOReturnSuccess);
         CHECK(fixture.physical_bytes==bytes+2*4*4096);
+        native_adreno_import_policy=1;
+        CHECK(p.client.submit(&submit,&reply,&ringclock)==kIOReturnSuccess);
+        fencemem[1]=reply.fence;wait.fence=reply.fence;
+        CHECK(p.client.waitFence(&wait,&ringclock)==kIOReturnSuccess && fixture.physical_bytes==bytes+2*4*4096);
         NativeAdrenoAbiBoFree ib_free{ib.handle};
         CHECK(p.client.freeBo(&ib_free)==kIOReturnSuccess);
         NativeAdrenoAbiBoFree released{imported.handle};
@@ -516,7 +529,8 @@ int main()
         fencemem[1]=1;
         CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnSuccess);
     }
-    /* Completed work never pins a buffer: no wait() call, the CP only advances its fence, and BoFree still succeeds. */
+    /* A buffer freed while its job runs stays mapped until the CP has passed the job (26c1da7), then goes without a wait() call; completed work
+     * never pins a buffer. */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
         NativeAdrenoAbiBoAlloc alloc{4096,12,0};
@@ -530,25 +544,29 @@ int main()
         NativeAdrenoAbiSubmitReply reply{};
         CHECK(p.client.submit(&submit,&reply,&ringclock)==kIOReturnSuccess);
         NativeAdrenoAbiBoFree request{allocated.handle};
-        CHECK(p.client.freeBo(&request)!=kIOReturnSuccess); /* the job is still in flight */
+        CHECK(p.client.freeBo(&request)==kIOReturnSuccess && p.vm.handleAt(0x800000));   /* the job is still in flight */
+        CHECK(p.client.allocBo(&alloc,&allocated)==kIOReturnSuccess && p.vm.handleAt(0x800000));   /* a new call does not take it away early */
         fencemem[1]=reply.fence;
-        CHECK(p.client.freeBo(&request)==kIOReturnSuccess && p.client.liveObjects()==0);
+        CHECK(p.client.mapBo(&(map={allocated.handle,0x800000,3,0,2,0}),&mapped)==kIOReturnSuccess);   /* the address is free at once */
+        CHECK(p.client.submit(&(submit.buffers[0]={allocated.handle,0x800000,1024},submit),&reply,&ringclock)==kIOReturnSuccess);
+        fencemem[1]=reply.fence;request.handle=allocated.handle;
+        CHECK(p.client.freeBo(&request)==kIOReturnSuccess && p.client.liveObjects()==0 && !p.vm.handleAt(0x800000));
         NativeAdrenoAbiWaitFence wait{reply.fence,0};
         CHECK(p.client.waitFence(&wait,&ringclock)==kIOReturnSuccess); /* retired job, fence already passed */
         NativeAdrenoAbiWaitFence future{reply.fence+5,0};
         CHECK(p.client.waitFence(&future,&ringclock)==kIOReturnBadArgument);
         CHECK(p.client.close()==kIOReturnSuccess);
     }
-    /* Large objects try one contiguous run first and fall back to scattered pages when that fails (and a refused retry). */
+    /* No pool here: a large object comes from scattered system memory in one try (882f4bf: no contiguous attempt first); a refusal leaves nothing
+     * behind and the next one works. */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
         NativeAdrenoAbiBoAlloc big{1u<<20,12,0};
-        NativeAdrenoAbiBoAllocReply allocated{};
+        NativeAdrenoAbiBoAllocReply allocated{},second{};
+        const unsigned pageable=fixture.pageable;
         fixture.allocation_fail_count=1;
-        CHECK(p.client.allocBo(&big,&allocated)==kIOReturnSuccess && allocated.handle && fixture.allocation_fail_count==0);
-        NativeAdrenoAbiBoAllocReply second{};
-        fixture.allocation_fail_count=2; /* contiguous and scattered both fail */
-        CHECK(p.client.allocBo(&big,&second)==kIOReturnNoMemory && !second.handle && fixture.allocation_fail_count==0);
+        CHECK(p.client.allocBo(&big,&second)==kIOReturnNoMemory && !second.handle && fixture.allocation_fail_count==0 && p.client.liveObjects()==0);
+        CHECK(p.client.allocBo(&big,&allocated)==kIOReturnSuccess && allocated.handle && fixture.pageable==pageable+1);
         NativeAdrenoAbiBoAlloc demanded{1u<<20,12,1};
         fixture.allocation_fail_count=1; /* a demanded contiguous run is not retried scattered */
         CHECK(p.client.allocBo(&demanded,&second)==kIOReturnNoMemory);
@@ -659,6 +677,7 @@ int main()
 IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *spans,size_t count,bool){return spans && count?kIOReturnSuccess:kIOReturnBadArgument;}
 IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *spans,size_t count,uint32_t *reset)
 {return spans && count && reset?kIOReturnSuccess:kIOReturnBadArgument;}
+bool NativeAdrenoPagesUncached(const NativeAdrenoPhysicalSpan *,size_t) {return false;}   /* the owner maps its memory cacheable */
 IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,NativeAdrenoCacheOperation op)
 {
     if(!physical || !bytes || ((physical|bytes)&4095) || op>NativeAdrenoInvalidate)std::abort();

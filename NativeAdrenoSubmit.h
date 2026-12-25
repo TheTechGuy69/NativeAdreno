@@ -86,7 +86,7 @@ class NativeAdrenoSubmit final {
     bool madeProgress();
     IOReturn oldHangCheck(bool *hung);
     NacSlow slow_{};
-    void watch(bool old_says);   /* gr2: the slow-job rows and the healthy sample, after each hang check */
+    void watch(bool old_says);   /* gr2: the slow-job rows, after each hang check; reads only */
     void slowRow(const NacSlowRow &);
     uint32_t insideJob(const Job &,const NacRegs &,uint64_t *base) const;
     NativeAdrenoVm *vm_=nullptr;   /* the default VM: the kernel's table, installed at bring-up */
@@ -163,6 +163,8 @@ public:
     /* gr2: everything about the job on the hung fence, before the recovery touches it. Reads only, but for the two selectors (NativeAdrenoCapture.h).
      * False: no unfinished job. */
     bool capture(NacCapture *out);
+    bool slowLook();                    /* gr2: one look at the job look_fence names */
+    bool healthyLook(uint32_t *seen);   /* gr2: the one healthy sample, when a job has just begun */
     const NativeAdrenoVm *jobVm(uint32_t fence) {const Job *job=find(fence);return job?job->vm:nullptr;}
     uint32_t hangStill() const {return still_checks_;}
     /* msm's recover_worker: the job on the hung fence is the guilty one (its VM is marked, NativeAdrenoVm::noteHang), the ring fence

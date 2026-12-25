@@ -319,14 +319,14 @@ int main()
         NativeAdrenoRecovery result{};
         const uint32_t refs=p.object.deviceReferences();
         CHECK(p.submit.recover(restart,nullptr,&ringclock,&result)==kIOReturnSuccess);
-        CHECK(restarted==1 && result.fence==1 && result.replayed==2 && result.guilty==&p.vm && p.vm.faults()==1 && !p.vm.unusable());
+        CHECK(restarted==1 && result.fence==1 && result.replayed==2 && result.guilty==&p.vm && p.vm.hangs()==1 && !p.vm.faults() && !p.vm.unusable());   /* a hang alone is counted, not a lost device (NativeAdrenoVm.h noteHang) */
         CHECK(fencemem[1]==1 && p.ring.lastSubmitted()==3 && p.submit.outstanding()==2 && p.object.deviceReferences()==refs-1);
         CHECK(p.submit.stats().restarts==1);
         fencemem[1]=3;
         CHECK(p.submit.wait(3,&ringclock,1000)==kIOReturnSuccess && p.submit.wait(2,&ringclock,1000)==kIOReturnSuccess);
         CHECK(p.submit.outstanding()==0);
-        /* A VM a hang made unusable submits nothing more. */
-        p.vm.noteHang(true);
+        /* A hang alone does not stop a VM; a banned one submits nothing more (GR-1b). */
+        p.vm.noteHang(true);CHECK(!p.vm.unusable());p.vm.ban();CHECK(p.vm.unusable() && p.vm.faults()==1);
         CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnNotPermitted);
         /* A restart that fails leaves the submit object poisoned. */
         CHECK(p.submit.recover([](void *,NativeAdrenoRing *,uint32_t)->IOReturn {return kIOReturnIOError;},nullptr,&ringclock,&result)==kIOReturnIOError);

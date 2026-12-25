@@ -754,32 +754,57 @@ void NativeAdrenoSubmit::slowRow(const NacSlowRow &row)
     w->slow[w->slow_count%NAC_SLOW_ROWS]=row;w->slow_count=w->slow_count+1;
     if(row.end==1 && row.new_ms)w->wrong=w->wrong+1;
 }
+/* After each hang check. Never writes a register: it only says which job is slow (look_fence); the board decides when to look. */
 void NativeAdrenoSubmit::watch(bool old_says)
 {
+    if(!(native_adreno_watch&NAC_WATCH_SHADOW))return;
     const NacIo *io=&native_adreno_capture_io;
     const uint64_t now=native_adreno_vm_now_us?native_adreno_vm_now_us():0;
-    uint32_t done=0;
+    uint32_t done=0,int0=0;
     if(!now || ring_->fenceValue(&done))return;
     const uint32_t last=ring_->lastSubmitted(),next=done<last?done+1:0;
-    Job *job=find(next);
-    NacRegs r{};bool have=false;
-    if(native_adreno_watch&NAC_WATCH_SHADOW) {
-        /* The detector's bit at every check; the position only from a job's second check on (it needs the selectors). */
-        uint32_t int0=0;const bool int_ok=next && io->read && !io->read(NAC_INT0,&int0);
-        if(next && next==slow_.fence) {(void)nac_read_regs(io,&r);have=true;}
-        NacSlowRow row;
-        if(nac_slow_step(&slow_,now,next,job?job->tag:0,old_says,int_ok,int0,have && r.ok,have?nac_position(&r):0,&row))slowRow(row);
-        if(have && r.aperture_back)native_adreno_watched.sample.aperture_bad=native_adreno_watched.sample.aperture_bad+1;
+    const Job *job=find(next);
+    const bool int_ok=next && io->read && !io->read(NAC_INT0,&int0);
+    NacSlowRow row;
+    if(nac_slow_step(&slow_,now,next,job?job->tag:0,old_says,int_ok,int0,&row))slowRow(row);
+    native_adreno_watched.look_fence=nac_slow_wants(&slow_);
+}
+/* One look at the slow job (3 selector writes). False: it is no longer the one, or it finished; nothing touched. */
+bool NativeAdrenoSubmit::slowLook()
+{
+    const uint64_t now=native_adreno_vm_now_us?native_adreno_vm_now_us():0;
+    uint32_t done=0;
+    if(!now || !attached_ || poisoned_ || !(native_adreno_watch&NAC_WATCH_SHADOW) || !nac_slow_wants(&slow_) || ring_->fenceValue(&done) || done+1!=slow_.fence)return false;
+    NacRegs r;
+    (void)nac_read_regs(&native_adreno_capture_io,&r,0);
+    nac_slow_look(&slow_,now,r.ok,r.ok?nac_position(&r):0);
+    native_adreno_watched.look_fence=nac_slow_wants(&slow_);
+    native_adreno_watched.looks=native_adreno_watched.looks+1;
+    if(r.left)native_adreno_watched.left=native_adreno_watched.left+1;
+    return true;
+}
+/* The one healthy sample: only when the job before has just finished (*seen: the fence at the last call), so this one has just begun. False:
+ * not now, nothing touched; call again. */
+bool NativeAdrenoSubmit::healthyLook(uint32_t *seen)
+{
+    uint32_t done=0,after=0;
+    if(!attached_ || poisoned_ || !(native_adreno_watch&NAC_WATCH_CAPTURE) || native_adreno_watched.sample.done || ring_->fenceValue(&done))return false;
+    const uint32_t before=*seen;*seen=done;
+    const uint32_t last=ring_->lastSubmitted();
+    if(!before || done==before || done>=last)return false;
+    const Job *job=find(done+1);
+    if(!job || !job->vm)return false;
+    NacRegs r;
+    (void)nac_read_regs(&native_adreno_capture_io,&r,1);
+    const bool running=!ring_->fenceValue(&after) && after==done;
+    uint64_t base=0;uint32_t inside=0;
+    for(uint32_t f=done+1;r.ok && !inside && f && f<=last;++f)if(const Job *j=find(f))inside=insideJob(*j,r,&base);
+    for(unsigned p=0;r.ok && !inside && p<2;++p) {   /* between two jobs the registers still name the last buffer */
+        const NacPos at=nac_pos(&r.pipe[p],1,0);
+        if(at.base && job->vm->handleAt(at.base)) {inside=4;base=at.base;}
     }
-    if((native_adreno_watch&NAC_WATCH_CAPTURE) && !native_adreno_watched.sample.done && job && job->vm) {
-        const bool counted=have && r.aperture_back;   /* above already */
-        if(!have)(void)nac_read_regs(io,&r);
-        uint64_t base=0;uint32_t after=0;
-        const uint32_t inside=r.ok?insideJob(*job,r,&base):0;
-        const bool running=!ring_->fenceValue(&after) && (int32_t)(after-next)<0;
-        NacRegs seen=r;if(counted)seen.aperture_back=0;
-        nac_sample_step(&native_adreno_watched.sample,&seen,inside,next,base,running);
-    }
+    nac_sample_set(&native_adreno_watched.sample,&r,inside,done+1,base,running);
+    return true;
 }
 bool NativeAdrenoSubmit::capture(NacCapture *o)
 {
@@ -794,7 +819,7 @@ bool NativeAdrenoSubmit::capture(NacCapture *o)
     const Job *job=find(o->fence);
     /* The registers first: twice, 1 ms apart. The fault record is only read (endFault clears it later). */
     const NacIo *io=&native_adreno_capture_io;
-    (void)nac_read_regs(io,&o->regs[0]);IODelay(1000);(void)nac_read_regs(io,&o->regs[1]);
+    (void)nac_read_regs(io,&o->regs[0],1);IODelay(1000);(void)nac_read_regs(io,&o->regs[1],1);
     const NativeAdrenoVm *const own=job && job->vm?job->vm:vm_;
     o->fault_ok=!own->faultState(o->fault);
     for(uint32_t f=o->fence;f && f<=o->last && o->jobs<NAC_JOBS;++f) {

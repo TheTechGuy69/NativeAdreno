@@ -8,9 +8,10 @@
 #include "AdrenoPM4.h"
 extern "C" uint64_t (*native_adreno_vm_now_us)(void);
 static uint64_t nowUs() {return clock_us;}
-/* ---- the registers behind the selectors ---- */
+/* ---- the registers behind the selectors; what somebody else left in them ---- */
+static const uint32_t Old=0x3000,OldDbg=0x41;
 static struct {
-    uint32_t aperture,dbg_addr,int0,refuse_read;bool refuse_write,sticky,dead_registers;unsigned reads,writes,illegal;
+    uint32_t aperture,dbg[2],int0,refuse_read;bool refuse_write,sticky,dead_registers;unsigned reads,writes,illegal;
     struct {uint64_t base;uint32_t size,reached;} ib[2][3];
 } a8;
 static int aread(uint32_t reg,uint32_t *v)
@@ -21,16 +22,18 @@ static int aread(uint32_t reg,uint32_t *v)
     if(reg==NAC_APERTURE) {*v=a8.aperture;return 0;}
     if(reg==NAC_INT0) {*v=a8.int0;return 0;}
     const int p=a8.aperture==0x1000?0:a8.aperture==0x2000?1:-1;
-    const bool behind=reg==NAC_DBG_DATA || (reg>=0x0900 && reg<=0x0923) || reg==0x08b3 || reg==0x08b7 || reg==0x084f || reg==0x08bb;
+    const bool behind=reg==NAC_DBG_DATA || reg==NAC_DBG_ADDR || (reg>=0x0900 && reg<=0x0923) || reg==0x08b3 || reg==0x08b7 || reg==0x084f || reg==0x08bb;
     if(behind && p<0) {++a8.illegal;return 0;}
-    if(a8.dead_registers) {*v=0xdeafbead;return 0;}
-    if(reg==Rptr || reg==0x080a)*v=cp.rptr;
+    if(a8.dead_registers && behind && reg!=NAC_DBG_ADDR) {*v=0xdeafbead;return 0;}
+    const uint32_t chosen=p<0?0:a8.dbg[p];
+    if(reg==NAC_DBG_ADDR)*v=chosen;
+    else if(reg==Rptr || reg==0x080a)*v=cp.rptr;
     else if(reg==Wptr)*v=cp.wptr;
     else if(reg>=0x0900 && reg<=0x090b) {
         const auto &i=a8.ib[p][(reg-0x0900)/4];const unsigned k=(reg-0x0900)%4;
         *v=k==0?(uint32_t)i.base:k==1?(uint32_t)(i.base>>32):k==2?i.size-i.reached:i.size;
-    } else if(reg==NAC_DBG_DATA && a8.dbg_addr>=NAC_DBG_FIRST && a8.dbg_addr<=NAC_DBG_LAST) {
-        const auto &i=a8.ib[p][(a8.dbg_addr-NAC_DBG_FIRST)/4];const unsigned k=(a8.dbg_addr-NAC_DBG_FIRST)%4;
+    } else if(reg==NAC_DBG_DATA && chosen>=NAC_DBG_FIRST && chosen<=NAC_DBG_LAST) {
+        const auto &i=a8.ib[p][(chosen-NAC_DBG_FIRST)/4];const unsigned k=(chosen-NAC_DBG_FIRST)%4;
         *v=k==0?(uint32_t)i.base:k==1?(uint32_t)(i.base>>32):k==2?i.size:i.reached;
     }
     return 0;
@@ -39,17 +42,20 @@ static int awrite(uint32_t reg,uint32_t v)
 {
     ++a8.writes;
     if(a8.refuse_write)return 1;
-    if(reg==NAC_APERTURE) {CHECK(v==0 || v==0x1000 || v==0x2000);if(!(a8.sticky && !v))a8.aperture=v;}
-    else if(reg==NAC_DBG_ADDR) {CHECK(a8.aperture && (!v || (v>=NAC_DBG_FIRST && v<=NAC_DBG_LAST)));a8.dbg_addr=v;}
+    if(reg==NAC_APERTURE) {CHECK(v==Old || v==0x1000 || v==0x2000);if(!(a8.sticky && v==Old))a8.aperture=v;}
+    else if(reg==NAC_DBG_ADDR) {CHECK(a8.aperture!=Old && (v==OldDbg || (v>=NAC_DBG_FIRST && v<=NAC_DBG_LAST)));a8.dbg[a8.aperture==0x2000]=v;}
     else CHECK(!"a write outside the two selectors");
     return 0;
 }
 static void phone(uint32_t watch)
 {
-    a8={};native_adreno_watch=watch;native_adreno_capture_io={aread,awrite};native_adreno_vm_now_us=nowUs;
+    a8={};a8.aperture=Old;a8.dbg[0]=a8.dbg[1]=OldDbg;native_adreno_watch=watch;native_adreno_capture_io={aread,awrite};native_adreno_vm_now_us=nowUs;
     std::memset((void *)&native_adreno_watched,0,sizeof native_adreno_watched);std::memset((void *)&native_adreno_life,0,sizeof native_adreno_life);
 }
-static void clean() {CHECK(a8.aperture==0 && a8.dbg_addr==0 && !a8.illegal);}
+static void clean() {CHECK(a8.aperture==Old && a8.dbg[0]==OldDbg && a8.dbg[1]==OldDbg && !a8.illegal);}
+/* a hang check, and the board's look after it, as its thread does */
+static void check(Rig *r,bool *h) {const unsigned w=a8.writes;CHECK(!r->submit.hangCheck(h) && a8.writes==w);if(native_adreno_watched.look_fence)CHECK(r->submit.slowLook() && a8.writes==w+3);}
+static unsigned wait4(Rig *r) {unsigned n=0;bool h=false;while(n<12 && !h) {clock_us+=500000;++n;check(r,&h);}return h?n:0;}
 static uint32_t *words(Client &c) {return static_cast<uint32_t *>(c.object.mapping());}
 static uint32_t seven(uint32_t op,uint32_t n) {uint32_t h=0;CHECK(AdrenoPM4Type7(op,n,&h)==AdrenoPM4Success);return h;}
 static uint32_t four(uint32_t reg,uint32_t n) {uint32_t h=0;CHECK(AdrenoPM4Type4(reg,n,&h)==AdrenoPM4Success);return h;}
@@ -64,7 +70,7 @@ int main()
         Rig *r=rig(1,0);phone(0);cp.hangs={r->web.iova};
         CHECK(!send(r,r->web,&f) && ticks(r) && !r->submit.capture(&c));
         CHECK(!r->submit.recover(reset,nullptr,&ringclock,&out) && out.guilty==&r->web.vm);
-        CHECK(!a8.reads && !a8.writes && !native_adreno_life.count && !native_adreno_watched.slow_count && !native_adreno_watched.sample.tries);
+        CHECK(!a8.reads && !a8.writes && !native_adreno_life.count && !native_adreno_watched.slow_count && !native_adreno_watched.looks);
     }
     /* 1. WebKit's job waits for a value in its own buffer that the CPU sees and RAM does not hold: everything is in the capture */
     {
@@ -81,12 +87,12 @@ int main()
         cp.hangs={r->web.iova};
         CHECK(!send(r,r->web,&f) && !send(r,r->bb,&g));
         for(unsigned p=0;p<2;++p)a8.ib[p][0]={r->web.iova,1024,p?after+5:after};
-        CHECK(ticks(r));clock_us+=100000;
+        CHECK(wait4(r));clock_us+=100000;
         const uint32_t reads=cp.regs[0];CHECK(r->submit.capture(&c) && c.ok && cp.regs[0]==reads);clean();
         CHECK(c.fence==f && c.done==f-1 && c.last==g && c.before_fence==before && c.before_tag==nat_tag("backboardd") && c.tag==nat_tag("com.apple.WebKit"));
         CHECK(c.age_ms>=2500 && c.age_ms<=3200 && c.ib_count==1 && c.ib[0].iova==r->web.iova && c.ib[0].words==1024 && c.ib[0].live);
         CHECK(c.jobs==2 && c.job[0].fence==f && c.job[1].fence==g && c.job[1].tag==nat_tag("backboardd"));
-        CHECK(c.regs[0].ok && c.regs[1].ok && !c.regs[0].aperture_back && nac_position(&c.regs[0])==nac_position(&c.regs[1]) && c.fault_ok);
+        CHECK(c.regs[0].ok && c.regs[1].ok && !c.regs[0].left && c.regs[0].aperture_old==Old && c.regs[1].aperture_back==Old && nac_position(&c.regs[0])==nac_position(&c.regs[1]) && c.fault_ok);
         const NacWaitFact *x=waitAt(c,value);
         CHECK(x && x->w.kind==1 && x->w.function==3 && x->w.want==0x55 && x->cpu==0x55 && x->ram==0x44 && x->over==1 && x->live==1 && !x->late);
         CHECK(x->base==r->web.iova && x->bytes==8192 && c.waits==1);
@@ -113,7 +119,7 @@ int main()
         Rig *r=rig(1,0);phone(NAC_WATCH_CAPTURE);
         CHECK(!r->submit.armInjection() && !send(r,r->web,&f) && cp.stuck);
         a8.ib[0][0]={r->web.iova,2048,2048};
-        CHECK(ticks(r) && r->submit.capture(&c) && c.ok);clean();
+        CHECK(ticks(r) && !a8.reads && !native_adreno_watched.look_fence && r->submit.capture(&c) && c.ok);clean();   /* the new rule off: the checks read nothing */
         const NacWaitFact *x=waitAt(c,FenceIova+NAH_HOLD);
         CHECK(x && x->live==2 && x->w.want==1 && x->cpu!=1 && !x->over);
         CHECK(!native_adreno_watched.slow_count);   /* the shadow rule has its own switch */
@@ -123,56 +129,67 @@ int main()
         Rig *r=rig(1,0);phone(NAC_WATCH_CAPTURE);cp.hangs={r->web.iova};CHECK(!send(r,r->web,&f) && ticks(r));
         a8.refuse_read=0x0918;CHECK(r->submit.capture(&c) && !c.ok && c.regs[0].refused==0x0918 && c.fence==f && c.ib_count==1);clean();
         a8.refuse_read=0;a8.refuse_write=true;CHECK(r->submit.capture(&c) && !c.ok && c.regs[0].refused==NAC_APERTURE);
-        a8.refuse_write=false;a8.sticky=true;CHECK(r->submit.capture(&c) && c.regs[0].aperture_back);
+        a8.refuse_write=false;a8.sticky=true;CHECK(r->submit.capture(&c) && c.regs[0].left);
     }
-    /* 4. the healthy sample: right with the A8xx registers, wrong when they answer nonsense, never "wrong" only because a job was too short */
+    /* 4. the healthy sample: no write from any check, however many; one look when a job has just begun; right, wrong, not judged */
     {
+        uint32_t seen=0;bool h;
+        auto begin=[&](Rig *r) {   /* one job ends, the next begins and runs */
+            seen=0;CHECK(!send(r,r->bb,&f));CHECK(!r->submit.healthyLook(&seen) && !r->submit.healthyLook(&seen));   /* idle: nothing */
+            cp.hangs={r->web.iova};CHECK(!send(r,r->bb,&f) && !send(r,r->web,&f));
+        };
         Rig *r=rig(1,0);phone(NAC_WATCH_CAPTURE);
-        for(unsigned i=0;i<30;++i) {CHECK(!send(r,r->web,&f));bool h;clock_us+=500000;CHECK(!r->submit.hangCheck(&h) && !h);}
-        CHECK(!native_adreno_watched.sample.tries);
-        cp.hangs={r->web.iova};a8.ib[0][0]={r->web.iova+64,1008,5};CHECK(!send(r,r->web,&f));
-        bool h;CHECK(!r->submit.hangCheck(&h));clean();
-        CHECK(native_adreno_watched.sample.done==1 && native_adreno_watched.sample.by==3 && native_adreno_watched.sample.fence==f);
-        const unsigned reads=a8.reads;CHECK(!r->submit.hangCheck(&h) && a8.reads==reads);   /* once */
-        phone(NAC_WATCH_CAPTURE);a8.dead_registers=true;
-        for(unsigned i=0;i<NAC_SAMPLE_WRONG;++i) {CHECK(!native_adreno_watched.sample.done);CHECK(!r->submit.hangCheck(&h));}
-        CHECK(native_adreno_watched.sample.done==2);clean();
-        NacSample s{};NacRegs none{};none.ok=1;for(unsigned i=0;i<100;++i)nac_sample_step(&s,&none,0,1,0,0);CHECK(!s.done && s.tries==100);
+        for(unsigned i=0;i<30;++i) {CHECK(!send(r,r->web,&f));clock_us+=500000;CHECK(!r->submit.hangCheck(&h) && !h);}
+        CHECK(!a8.writes && !a8.reads);
+        begin(r);a8.ib[0][0]={r->web.iova+64,1008,5};{uint32_t same=f-1;CHECK(!r->submit.healthyLook(&same) && same==f-1);}   /* already running for a while: not this one */
+        CHECK(!a8.writes && r->submit.healthyLook(&seen));clean();
+        CHECK(native_adreno_watched.sample.done==1 && native_adreno_watched.sample.by==3 && native_adreno_watched.sample.fence==f && a8.writes==2+2*13+1);
+        const unsigned w=a8.writes;seen=1;CHECK(!r->submit.healthyLook(&seen) && a8.writes==w);   /* once in a boot */
+        r=rig(1,0);phone(NAC_WATCH_CAPTURE);begin(r);a8.dead_registers=true;CHECK(r->submit.healthyLook(&seen));clean();
+        CHECK(native_adreno_watched.sample.done==2);
+        r=rig(1,0);phone(NAC_WATCH_CAPTURE);begin(r);a8.ib[1][0]={r->web.iova+8192-64,16,16};a8.refuse_read=0x0918;CHECK(r->submit.healthyLook(&seen));clean();
+        CHECK(native_adreno_watched.sample.done==3);
+        a8.refuse_read=0;const unsigned sent=a8.writes;NacRegs n{};   /* a selector that reads as asleep: no write of it */
+        a8.aperture=NAC_ASLEEP;CHECK(!nac_read_regs(&native_adreno_capture_io,&n,1) && n.refused==NAC_APERTURE && a8.writes==sent);a8.aperture=Old;
+        a8.dbg[0]=NAC_ASLEEP;CHECK(!nac_read_regs(&native_adreno_capture_io,&n,1) && n.refused==NAC_DBG_ADDR && a8.writes==sent+2 && a8.dbg[0]==NAC_ASLEEP);a8.dbg[0]=OldDbg;clean();
+        NacSample s{};n={};n.ok=1;nac_sample_set(&s,&n,0,1,0,0);CHECK(s.done==3);
+        s={};nac_sample_set(&s,&n,4,1,9,1);CHECK(s.done==1 && s.by==4);
+        r=rig(1,0);phone(NAC_WATCH_SHADOW);begin(r);CHECK(!r->submit.healthyLook(&seen) && !a8.writes);   /* its own switch */
     }
     /* 5. slow jobs. One that moves: the old rule (blind on A8xx) calls it hung, the new one does not; it then finishes by itself */
     {
         Rig *r=rig(0,0);phone(NAC_WATCH_SHADOW);cp.hangs={r->web.iova};CHECK(!send(r,r->web,&f));
-        unsigned old=0;
-        for(unsigned n=0;n<12;++n) {bool h=false;clock_us+=500000;a8.ib[0][0]={r->web.iova,1024,n};CHECK(!r->submit.hangCheck(&h));old+=h;}
+        unsigned old=0;{bool h;clock_us+=500000;CHECK(!r->submit.hangCheck(&h) && !native_adreno_watched.look_fence && !r->submit.slowLook() && !a8.writes);}   /* new: no look yet */
+        for(unsigned n=0;n<12;++n) {bool h=false;clock_us+=500000;a8.ib[0][0]={r->web.iova,1024,n};check(r,&h);old+=h;}
         clean();CHECK(old && !native_adreno_watched.slow_count);
-        cp.hangs.clear();cpRun();bool h=false;clock_us+=500000;CHECK(!r->submit.hangCheck(&h) && !r->submit.retireCompleted());
+        cp.hangs.clear();cpRun();bool h=false;clock_us+=500000;check(r,&h);CHECK(!r->submit.retireCompleted());
         const NacSlowRow &s=native_adreno_watched.slow[0];
         CHECK(native_adreno_watched.slow_count==1 && s.fence==f && s.end==1 && s.old_ms && !s.new_ms && s.moved>=9 && !s.still_ms && s.ms>=5500);
         CHECK(!native_adreno_watched.wrong && counts(r) && !r->submit.stats().killed);
         /* one that does not move but is only slow: the new rule is wrong about it, and says so (-878) */
-        cp.hangs={r->web.iova};CHECK(!send(r,r->web,&f));for(unsigned n=0;n<8;++n) {clock_us+=500000;CHECK(!r->submit.hangCheck(&h));}
-        cp.hangs.clear();cpRun();clock_us+=500000;CHECK(!r->submit.hangCheck(&h));
+        cp.hangs={r->web.iova};CHECK(!send(r,r->web,&f));for(unsigned n=0;n<8;++n) {clock_us+=500000;check(r,&h);}
+        cp.hangs.clear();cpRun();clock_us+=500000;check(r,&h);
         const NacSlowRow &t=native_adreno_watched.slow[1];
         CHECK(native_adreno_watched.slow_count==2 && t.end==1 && t.new_ms && t.why==2 && native_adreno_watched.wrong==1);
         /* three looks at one place, then the next, ten times over: slow, never "not moving" */
-        cp.hangs={r->web.iova};CHECK(!send(r,r->web,&f));for(unsigned n=0;n<18;++n) {clock_us+=500000;a8.ib[0][0].reached=300+n/3;CHECK(!r->submit.hangCheck(&h));}
-        cp.hangs.clear();cpRun();clock_us+=500000;CHECK(!r->submit.hangCheck(&h));
+        cp.hangs={r->web.iova};CHECK(!send(r,r->web,&f));for(unsigned n=0;n<18;++n) {clock_us+=500000;a8.ib[0][0].reached=300+n/3;check(r,&h);}
+        cp.hangs.clear();cpRun();clock_us+=500000;check(r,&h);
         CHECK(native_adreno_watched.slow_count==3 && !native_adreno_watched.slow[2].new_ms && !native_adreno_watched.slow[2].still_ms && native_adreno_watched.slow[2].moved>=5);
         /* the 10 s limit, for one that moves for ever */
-        cp.hangs={r->web.iova};CHECK(!send(r,r->web,&f));for(unsigned n=0;n<24;++n) {clock_us+=500000;a8.ib[0][0].reached=400+n;CHECK(!r->submit.hangCheck(&h));}
-        cp.hangs.clear();cpRun();clock_us+=500000;CHECK(!r->submit.hangCheck(&h));
+        cp.hangs={r->web.iova};CHECK(!send(r,r->web,&f));for(unsigned n=0;n<24;++n) {clock_us+=500000;a8.ib[0][0].reached=400+n;check(r,&h);}
+        cp.hangs.clear();cpRun();clock_us+=500000;check(r,&h);
         CHECK(native_adreno_watched.slow_count==4 && native_adreno_watched.slow[3].why==3 && native_adreno_watched.slow[3].new_ms>=10000 && native_adreno_watched.wrong==2);
         /* the detector: only a new edge counts; a bit left from before never does */
         a8.int0=NAC_INT0_HANG;cp.hangs={r->web.iova};CHECK(!send(r,r->web,&f));
-        for(unsigned n=0;n<4;++n) {clock_us+=500000;a8.ib[0][0].reached=100+n;CHECK(!r->submit.hangCheck(&h));}
-        cp.hangs.clear();cpRun();CHECK(!r->submit.hangCheck(&h) && native_adreno_watched.slow[4].end==1 && !native_adreno_watched.slow[4].detector_ms && !native_adreno_watched.slow[4].new_ms);
+        for(unsigned n=0;n<4;++n) {clock_us+=500000;a8.ib[0][0].reached=100+n;check(r,&h);}
+        cp.hangs.clear();cpRun();check(r,&h);CHECK(native_adreno_watched.slow[4].end==1 && !native_adreno_watched.slow[4].detector_ms && !native_adreno_watched.slow[4].new_ms);
         a8.int0=0;cp.hangs={r->web.iova};CHECK(!send(r,r->web,&f));
-        for(unsigned n=0;n<4;++n) {clock_us+=500000;a8.ib[0][0].reached=200+n;if(n==2)a8.int0=NAC_INT0_HANG;CHECK(!r->submit.hangCheck(&h));}
-        cp.hangs.clear();cpRun();CHECK(!r->submit.hangCheck(&h) && native_adreno_watched.slow[5].detector_ms && native_adreno_watched.slow[5].why==1);
+        for(unsigned n=0;n<4;++n) {clock_us+=500000;a8.ib[0][0].reached=200+n;if(n==2)a8.int0=NAC_INT0_HANG;check(r,&h);}
+        cp.hangs.clear();cpRun();check(r,&h);CHECK(native_adreno_watched.slow[5].detector_ms && native_adreno_watched.slow[5].why==1);
         /* quick jobs leave no row */
         const uint32_t rows=native_adreno_watched.slow_count;
-        for(unsigned n=0;n<10;++n) {CHECK(!send(r,r->web,&f));clock_us+=500000;CHECK(!r->submit.hangCheck(&h));}
-        CHECK(native_adreno_watched.slow_count==rows);
+        const unsigned w=a8.writes;for(unsigned n=0;n<10;++n) {CHECK(!send(r,r->web,&f));clock_us+=500000;check(r,&h);}
+        CHECK(native_adreno_watched.slow_count==rows && a8.writes==w && !r->submit.slowLook());clean();
     }
     /* 6. buffers: the real client code. Freed while a job runs: kept (asked, not unmapped); the address used again only after the job */
     {
