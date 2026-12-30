@@ -609,6 +609,9 @@ int main()
         CHECK(mapped.token && mapped.bytes==4096);
         const uint32_t token=mapped.token;
         CHECK(p.client.cpuMap(&map,&mapped)==kIOReturnSuccess && mapped.token==token);
+        /* Call 0x4d41 holds a lease while it maps: only on a BO somebody else has leased, and it gives back exactly its own. */
+        CHECK(!p.client.holdMapping(0) && !p.client.holdMapping(token+1) && !p.client.letMapping(token+1));
+        CHECK(p.client.holdMapping(token) && p.client.mappingLeases(token)==3 && p.client.letMapping(token)==2 && p.client.mappingLeases(token)==2);
         NativeAdrenoAbiBoFree released{allocated.handle};
         CHECK(p.client.freeBo(&released)==kIOReturnBusy);
         CHECK(p.client.close()==kIOReturnBusy);
@@ -619,7 +622,9 @@ int main()
         CHECK(p.client.freeBo(&released)==kIOReturnBusy); /* one lease left */
         CHECK(p.client.cpuUnmap(&unmap)==kIOReturnSuccess);
         CHECK(p.client.cpuUnmap(&unmap)==kIOReturnBusy);
+        CHECK(!p.client.holdMapping(token) && !p.client.letMapping(token));   /* nobody holds it: no lease out of nothing */
         CHECK(p.client.freeBo(&released)==kIOReturnSuccess);
+        CHECK(!p.client.holdMapping(token));
         CHECK(p.client.cpuMap(&map,&mapped)==kIOReturnBadArgument);
         CHECK(p.client.close()==kIOReturnSuccess);
     }

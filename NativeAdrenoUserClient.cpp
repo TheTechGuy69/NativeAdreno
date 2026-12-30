@@ -938,6 +938,16 @@ IOReturn NativeAdrenoUserClient::cpuMap(const NativeAdrenoAbiBoCpuMap *request,
     reply->token=entry->token;reply->bytes=entry->memory.bytes();
     return kIOReturnSuccess;
 }
+bool NativeAdrenoUserClient::holdMapping(uint32_t token)
+{
+    if(!open_ || !memoryForToken(token) || at(token-1).mapping_leases==UINT32_MAX)return false;
+    ++at(token-1).mapping_leases;
+    return true;
+}
+uint32_t NativeAdrenoUserClient::letMapping(uint32_t token)
+{
+    return open_ && memoryForToken(token)?--at(token-1).mapping_leases:0;
+}
 IOReturn NativeAdrenoUserClient::cpuUnmap(const NativeAdrenoAbiBoCpuUnmap *request)
 {
     if(!request)return kIOReturnBadArgument;

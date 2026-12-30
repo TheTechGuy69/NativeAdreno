@@ -20,6 +20,7 @@
 #include <IOKit/IOUserClient.h>
 #include <string.h>
 #include <kern/thread.h>
+#include "NativeAdrenoMapHere.h"
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoDiag.h"
 #include "NativeAdrenoGpuContext.h"
@@ -467,6 +468,8 @@ public:
     IOReturn newUserClient(task_t owningTask,void *securityID,UInt32 type,
         OSDictionary *properties,IOUserClient **handler) APPLE_KEXT_OVERRIDE;
 };
+/* Call 0x4d41: [0] views given, [1] refused, [2] the last refusal (NativeAdrenoMapHere). */
+extern "C" {volatile uint32_t native_adreno_map_here[3];}
 OSDefineMetaClassAndStructors(NativeAdrenoGpuPublished,IOService)
 
 class AGXDeviceUserClient : public IOUserClient {
@@ -483,7 +486,9 @@ class AGXDeviceUserClient : public IOUserClient {
      * the descriptor again and unmaps only a mapping that belongs to THAT descriptor (kIOMapReference); a fresh descriptor per call made the
      * unmap a silent no-op, the user PTEs outlived BoCpuUnmap, and BoFree handed pages with a live user mapping to the VM:
      * pmap_assert_free panicked the freeing core and the panic screen parked it (the "BoFree hang", dead touch). */
-    struct View {uint32_t token;IOMemoryDescriptor *descriptor;};
+    struct View {uint32_t token;IOMemoryDescriptor *descriptor;IOMemoryMap *here;};   /* here: the mapping call 0x4d41 made (NativeAdrenoMapHere.h) */
+    struct MapHere;
+    IOReturn mapHere(const void *input,size_t input_size,void *output,size_t output_size);
     /* One view per live BO token. The cache holds every BO the client has (it grows with the tokens): a BO whose view is not cached makes
      * IOConnectUnmapMemory64 (which asks clientMemoryForType again) a no-op, the user mapping outlives BoFree and the freed pages panic
      * pmap_assert_free. A cache of 64 held until the render server's hundreds of mapped BOs (int-087). */
@@ -623,16 +628,44 @@ bool AGXDeviceUserClient::mount(bool kernel)
 void AGXDeviceUserClient::dropViews(uint32_t token)
 {
     for(;;) {
-        IOMemoryDescriptor *view=nullptr;
+        IOMemoryDescriptor *view=nullptr;IOMemoryMap *here=nullptr;
         IOLockLock(g.lock);
-        if(token) {View *v=viewSlot(token);if(v && v->descriptor && v->token==token) {view=v->descriptor;v->descriptor=nullptr;v->token=0;}}
-        else if(views_)for(size_t i=0;i<view_capacity_;++i) {View &v=views_[i];if(v.descriptor) {view=v.descriptor;v.descriptor=nullptr;v.token=0;break;}}
+        if(token) {View *v=viewSlot(token);if(v && v->descriptor && v->token==token) {view=v->descriptor;here=v->here;*v={};}}
+        else if(views_)for(size_t i=0;i<view_capacity_;++i) {View &v=views_[i];if(v.descriptor) {view=v.descriptor;here=v.here;v={};break;}}
         IOLockUnlock(g.lock);
         if(!view)return;
+        if(here)here->release();   /* the only reference: this unmaps the user range */
         /* The returned reference is the last one outside the descriptor's own list: dropping it frees the map, which unmaps the user range. */
         while(removeMappingForDescriptor(view))native_adreno_metal_diag.forced_unmaps=native_adreno_metal_diag.forced_unmaps+1;
         view->release();
     }
+}
+/* Call 0x4d41: the BO's CPU view mapped here, for a process whose sandbox refuses IOConnectMapMemory64. */
+struct AGXDeviceUserClient::MapHere {
+    AGXDeviceUserClient *c;
+    void lock() {IOLockLock(g.lock);}
+    void unlock() {IOLockUnlock(g.lock);}
+    bool hold(uint32_t token) {return c->live_ && c->core_->holdMapping(token);}
+    uint32_t let(uint32_t token) {return c->live_?c->core_->letMapping(token):0;}
+    /* Only beside the cached descriptor: dropViews finds the mapping through it. */
+    IOMemoryMap **slot(uint32_t token) {View *v=c->viewSlot(token);return v && v->descriptor && v->token==token?&v->here:nullptr;}
+    IOMemoryMap *make(uint32_t token) {return c->mapClientMemory64(token,current_task(),kIOMapAnywhere,0);}
+    uint64_t address(IOMemoryMap *m) {return m->getAddress();}
+    uint64_t bytes(IOMemoryMap *m) {return m->getSize();}
+    void drop(IOMemoryMap *m) {m->release();}
+    void dropViews(uint32_t token) {c->dropViews(token);}
+};
+IOReturn AGXDeviceUserClient::mapHere(const void *input,size_t input_size,void *output,size_t output_size)
+{
+    if(!input || input_size!=sizeof(NativeAdrenoAbiMapHere) || !output || output_size!=sizeof(NativeAdrenoAbiMapHereReply))return kIOReturnBadArgument;
+    if(kernel_ || handoffOnly_)return kIOReturnUnsupported;
+    NativeAdrenoAbiMapHere request;NativeAdrenoAbiMapHereReply reply;MapHere host{this};
+    memcpy(&request,input,sizeof(request));
+    const uint32_t result=nativeAdrenoMapHere<IOMemoryMap>(host,request,reply);
+    native_adreno_map_here[result?1:0]=native_adreno_map_here[result?1:0]+1;
+    if(result) {native_adreno_map_here[2]=result;return result<=NAMH_NO_LEASE?kIOReturnBadArgument:result==NAMH_NO_VIEW?kIOReturnNoMemory:kIOReturnNotReady;}
+    memcpy(output,&reply,sizeof(reply));
+    return kIOReturnSuccess;
 }
 /* Room for token's view slot (tokens are entry indices plus one, so they stay below the client's object count). */
 bool AGXDeviceUserClient::growViews(uint32_t token)
@@ -973,6 +1006,7 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
         native_adreno_import_stats[2]=native_adreno_import_stats[2]+output_size;
         return kIOReturnSuccess;
     }
+    if(method==NativeAdrenoMethodBoCpuMapHere)return mapHere(input,input_size,output,output_size);
     if(method==NativeAdrenoMethodBoCpuUnmap && input && input_size==sizeof(NativeAdrenoAbiBoCpuUnmap)) {
         /* The view is shared by every CPU mapping of the BO, and dropViews removes all of them. A BO mapped twice (the view cache served 207
          * second requests in int-177) lost both mappings at the first unmap, and the other holder's next store hit an unmapped page: the

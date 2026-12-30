@@ -129,6 +129,9 @@ public:
     NativeAdrenoMemory *memoryForToken(uint32_t token);
     /* CPU mappings of the BO of this token that BoCpuMap handed out and BoCpuUnmap has not given back; 0 for no such BO. */
     uint32_t mappingLeases(uint32_t token) const;
+    /* One more lease of a BO that has one (false otherwise), and back (the leases left): call 0x4d41 holds the BO while it maps it. */
+    bool holdMapping(uint32_t token);
+    uint32_t letMapping(uint32_t token);
     IOReturn query(NativeAdrenoAbiParams *);
     IOReturn allocBo(const NativeAdrenoAbiBoAlloc *,NativeAdrenoAbiBoAllocReply *);
     IOReturn allocBoInner(const NativeAdrenoAbiBoAlloc *,NativeAdrenoAbiBoAllocReply *);
