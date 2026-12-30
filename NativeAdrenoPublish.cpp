@@ -24,6 +24,7 @@
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoDiag.h"
 #include "NativeAdrenoGpuContext.h"
+#include "NativeAdrenoPluginChoice.h"
 
 extern "C" void proc_selfname(char *, int);
 extern "C" volatile uint32_t native_adreno_table_switches[8];
@@ -110,6 +111,71 @@ struct NativeAdrenoVmName {const void *vm; char name[20]; uint32_t pid,jobs;};  
 static struct NativeAdrenoVmName gVmNames[128];
 static uint32_t gVmNamesUsed;
 static IOLock *gStatusLock;   /* G8b-1: native_adreno_status_log's writers */
+
+/* g9a (NativeAdrenoPluginChoice.h): the board switches it on before the accelerator is published; without that call nothing changes. Its own
+ * lock, held for a few instructions only: a process start must never wait for the GPU's lock. */
+static NativeAdrenoPluginChoice gPlugin;
+static IOLock *gPluginLock;
+static OSString *gPluginText[2];
+static const volatile uint64_t *gPluginFrames;
+static uint64_t pluginMs(void)
+{
+    uint64_t ns=0;
+    absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+    return ns/1000000u;
+}
+extern "C" bool native_adreno_plugin_setup(const char *bundle,const char *device_class,const volatile uint64_t *frames)
+{
+    if(gPluginLock || !bundle || !device_class || !frames)return false;
+    gPluginText[0]=OSString::withCString(bundle);gPluginText[1]=OSString::withCString(device_class);
+    IOLock *lock=gPluginText[0] && gPluginText[1]?IOLockAlloc():nullptr;
+    if(!lock)return false;
+    gPluginFrames=frames;gPlugin.on=true;
+    __atomic_store_n(&gPluginLock,lock,__ATOMIC_RELEASE);
+    return true;
+}
+/* The caller's own answer for a property (retained), or nullptr: the accelerator's property counts. */
+extern "C" OSObject *native_adreno_plugin_property(const char *key)
+{
+    IOLock *lock=__atomic_load_n(&gPluginLock,__ATOMIC_ACQUIRE);
+    const int which=!lock || !key?-1:!strcmp(key,"MetalPluginName")?0:!strcmp(key,"MetalPluginClassName")?1:-1;
+    if(which<0)return nullptr;
+    char name[20]={};
+    proc_selfname(name,sizeof name);
+    const int pid=proc_selfpid();
+    const uint64_t now=pluginMs();
+    IOLockLock(lock);
+    const bool native=npc_ask(&gPlugin,name,pid,now);
+    IOLockUnlock(lock);
+    if(!native)return nullptr;
+    gPluginText[which]->retain();
+    return gPluginText[which];
+}
+static bool native_adreno_plugin_open(const char *name)
+{
+    IOLock *lock=__atomic_load_n(&gPluginLock,__ATOMIC_ACQUIRE);
+    if(!lock)return true;
+    const int pid=proc_selfpid();
+    const uint64_t now=pluginMs(),frames=*gPluginFrames;
+    IOLockLock(lock);
+    const bool yes=npc_open(&gPlugin,name,pid,now,frames);
+    IOLockUnlock(lock);
+    return yes;
+}
+/* The board, once a second: the reason for the way back (0 none), a copy of the state for its rows, and the processes to end now. */
+extern "C" int native_adreno_plugin_tick(uint64_t faults,uint64_t hangs,NativeAdrenoPluginChoice *seen,int pid[2],const char *name[2],unsigned *victims)
+{
+    IOLock *lock=__atomic_load_n(&gPluginLock,__ATOMIC_ACQUIRE);
+    if(victims)*victims=0;
+    if(!lock || !seen || !victims)return 0;
+    const uint64_t now=pluginMs(),frames=*gPluginFrames;
+    IOLockLock(lock);
+    const int why=npc_tick(&gPlugin,now,frames,faults,hangs);
+    *victims=npc_victims(&gPlugin,now,pid,name);
+    *seen=gPlugin;
+    IOLockUnlock(lock);
+    return why;
+}
 
 /* Why the latest mount of a connection failed: [0] 1 no address space, 2 the core's open, 3 the window scope; [1] its IOReturn; [2] the queue base; [3] failures so far. */
 volatile uint32_t native_adreno_mount_fail[4];
@@ -1225,6 +1291,10 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
     const bool kernel=owningTask==kernel_task;
     char opener[20]={};
     proc_selfname(opener,sizeof opener);
+    if(!kernel && !native_adreno_plugin_open(opener)) {   /* g9a: only the listed processes get the GPU */
+        connection->release();
+        return kIOReturnNotPermitted;
+    }
     if(!kernel && (macf || resolver!=uint32_t(kIOReturnSuccess))) {
         connection->setProperty("NativeSandboxGrant",kOSBooleanTrue);
         native_adreno_metal_diag.grants=native_adreno_metal_diag.grants+1;
