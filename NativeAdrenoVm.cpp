@@ -52,6 +52,7 @@ static bool validBinding(const NativeAdrenoVmRegion &r,unsigned upper)
 }
 ArmSmmu4KLiveRegion NativeAdrenoVm::region(unsigned upper) const
 {
+    if(tree_)return {regions_[upper].arena,regions_[upper].state,nullptr,0};   /* map() and unmap() give the kit what it needs of the list */
     return {regions_[upper].arena,regions_[upper].state,
         ranges_+(upper?lower_count_:0),upper?upper_count_:lower_count_};
 }
@@ -61,6 +62,10 @@ extern "C" {uint64_t (*native_adreno_vm_now_us)(void)=nullptr;volatile uint64_t 
 /* {count, us, spans} per kind: 0 map of driver memory, 1 import map without the alias pass, 2 import map with it, 3 unmap dropping its
  * pages from the TLB one by one, 4 unmap invalidating the ASID. */
 extern "C" {volatile uint64_t native_adreno_vm_kind_us[5][3];}
+/* gr2f: 1 = an address space attached from now on keeps its mappings in a tree (NativeAdrenoVm::tree_); the board sets it before the first
+ * attach. native_adreno_vm_tree_state: [0] address spaces attached with it, [1] unmaps refused because the tree did not hold the mapping
+ * (code -884). native_adreno_vm_unmap_longest: the longest unmap in us since the log's reader last took it (it stores 0). */
+extern "C" {volatile uint32_t native_adreno_vm_tree;volatile uint32_t native_adreno_vm_tree_state[2];volatile uint64_t native_adreno_vm_unmap_longest;}
 namespace {
 struct PhaseClock {
     uint64_t last=native_adreno_vm_now_us?native_adreno_vm_now_us():0,began=last;
@@ -74,6 +79,7 @@ struct PhaseClock {
         const uint64_t total=native_adreno_vm_now_us()-began;
         native_adreno_vm_phase_us[row][0]+=1;native_adreno_vm_phase_us[row][7]+=bytes;
         if(total>native_adreno_vm_phase_us[row][6])native_adreno_vm_phase_us[row][6]=total;
+        if(row==1 && total>native_adreno_vm_unmap_longest)native_adreno_vm_unmap_longest=total;
     }
 };
 }
@@ -132,6 +138,7 @@ IOReturn NativeAdrenoVm::attach(const ArmSmmu4KIo *io,ArmSmmu4KContextConfig *co
     if(!ranges_ || !alias_scratch_ || !mappings_ || !index_.allocate()) {freeTables();return kIOReturnNoMemory;}
     memset(mappings_,0,sizeof(Mapping)*64);
     free_hint_=0;high_=0;memset(class_spans_,0,sizeof(class_spans_));
+    root_=0;tree_=native_adreno_vm_tree!=0;if(tree_)native_adreno_vm_tree_state[0]=native_adreno_vm_tree_state[0]+1;
     io_=*io;context_=context;streams_=streams;budget_=budget;
     if(lower)regions_[0]=*lower;if(upper)regions_[1]=*upper;
     for(unsigned i=0;i<2;++i)if(regions_[i].arena) {
@@ -170,7 +177,7 @@ bool NativeAdrenoVm::growRanges(size_t needed)
     if(!made)return false;
     uint32_t *scratch=IONewData(uint32_t,size);
     if(!scratch) {IODeleteData(made,ArmSmmu4KRange,size);return false;}
-    memcpy(made,ranges_,spanCount()*sizeof(*ranges_));
+    if(!tree_)memcpy(made,ranges_,spanCount()*sizeof(*ranges_));   /* the tree keeps nothing there between calls */
     IODeleteData(ranges_,ArmSmmu4KRange,capacity_);IODeleteData(alias_scratch_,uint32_t,capacity_);
     ranges_=made;alias_scratch_=scratch;capacity_=size;
     for(auto &r:regions_)if(r.arena) {r.arena->alias_scratch=alias_scratch_;r.arena->alias_scratch_entries=capacity_;}
@@ -206,6 +213,18 @@ IOReturn NativeAdrenoVm::findAddress(unsigned upper,size_t bytes,uint64_t alignm
         (alignment&(alignment-1)))return kIOReturnBadArgument;
     const ArmSmmu4KLiveArena *a=regions_[upper].arena;
     uint64_t offset=0;
+    if(tree_) {
+        /* The walk below over mappings: inside one there is no gap, and where a range of it ends the walk, its last one does too. */
+        for(uint32_t n=nodeAt(a->iova);;n=nodeAfter(n)) {
+            const uint64_t rem=(a->iova+offset)&(alignment-1),padding=rem?alignment-rem:0;
+            if(padding>a->bytes-offset)return kIOReturnNoResources;offset+=padding;
+            if(bytes>a->bytes-offset)return kIOReturnNoResources;
+            const uint64_t at=n?mappings_[n-1].iova-a->iova:a->bytes;
+            if(at>=a->bytes || (at>=offset && bytes<=at-offset)) {*out=a->iova+offset;return kIOReturnSuccess;}
+            const uint64_t end=at+mappings_[n-1].memory->bytes();
+            if(end>offset)offset=end;
+        }
+    }
     for(size_t i=upper?lower_count_:0;;++i) {
         uint64_t rem=(a->iova+offset)&(alignment-1),padding=rem?alignment-rem:0;
         if(padding>a->bytes-offset)return kIOReturnNoResources;offset+=padding;
@@ -226,8 +245,11 @@ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upp
     const ArmSmmu4KLiveArena *a=regions_[upper].arena;
     if((iova&4095) || iova<a->iova || iova-a->iova>=a->bytes || memory->bytes()>a->bytes-(iova-a->iova))
         return kIOReturnBadArgument;
-    if(memory->spanCount()>capacity_-spanCount())return kIOReturnNoResources;
-    {
+    if(memory->spanCount()>capacity_-(tree_?0:spanCount()))return kIOReturnNoResources;
+    if(tree_) {
+        const uint32_t n=nodeAt(iova);
+        if(n && mappings_[n-1].iova<=iova+(memory->bytes()-1))return kIOReturnBusy;
+    } else {
         /* ranges_ is sorted by address: only the first range not wholly below iova can overlap (native addresses may end at 2^64,
          * so ends are compared as last bytes). A walk over every range cost each map a pass over 52609 of them (i567). */
         const size_t i=rangeAt(iova);
@@ -254,6 +276,23 @@ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upp
     const unsigned mine=aliasClass(permissions,writeback,shareability);
     const size_t other=spanCount()-class_spans_[mine&15];
     if(!other)return kIOReturnSuccess;
+    if(tree_) {
+        /* The same question as below, asked of the mappings of every other class: does one of their spans share a page with a new one? */
+        const size_t n=memory->spanCount();
+        uint32_t *scratch=a->alias_scratch && n<=a->alias_scratch_entries?a->alias_scratch:nullptr;
+        for(size_t i=0;scratch && i<n;++i)scratch[i]=(uint32_t)i;
+        NativeAdrenoPhysicalIndex index(memory->spans(),scratch,scratch?n:0);
+        for(size_t k=0;k<high_;++k) {
+            const Mapping &m=mappings_[k];
+            if(!m.memory || aliasClass(m.permissions,m.writeback,m.shareability)==mine)continue;
+            for(size_t i=0;i<m.memory->spanCount();++i) {
+                const auto &r=m.memory->spans()[i];
+                if(scratch) {if(index.overlaps(r.physical,r.bytes))return kIOReturnBadArgument;continue;}
+                for(size_t j=0;j<n;++j)if(overlap(memory->spans()[j].physical,memory->spans()[j].bytes,r.physical,r.bytes))return kIOReturnBadArgument;
+            }
+        }
+        return kIOReturnSuccess;
+    }
     const bool indexNew=memory->spanCount()<=other;
     const size_t smaller=indexNew?memory->spanCount():other;
     uint32_t *order=a->alias_scratch;
@@ -338,6 +377,58 @@ void NativeAdrenoVm::erase(size_t at,size_t n,unsigned upper)
     memmove(ranges_+at,ranges_+at+n,(count-at-n)*sizeof(*ranges_));
     if(upper)upper_count_-=n;else lower_count_-=n;
 }
+/* gr2f, the treap (tree_). Nodes are mappings_ slots + 1; a node's priority is a mix of its map count, so the depth stays about 2 log2(n)
+ * whatever the order of the addresses. Every walk is a loop: the kernel stack does not grow with it. */
+static uint32_t treePriority(uint64_t n)
+{n=(n^(n>>30))*UINT64_C(0xbf58476d1ce4e5b9);n=(n^(n>>27))*UINT64_C(0x94d049bb133111eb);return (uint32_t)(n>>32);}
+/* The first mapping whose last byte is at or past iova (0: none), as rangeAt. */
+uint32_t NativeAdrenoVm::nodeAt(uint64_t iova) const
+{
+    uint32_t best=0;
+    for(uint32_t n=root_;n;) {
+        if(lastByte(n)<iova)n=mappings_[n-1].right;else {best=n;n=mappings_[n-1].left;}
+    }
+    return best;
+}
+uint32_t NativeAdrenoVm::nodeAfter(uint32_t node) const
+{const uint64_t last=lastByte(node);return last==UINT64_MAX?0:nodeAt(last+1);}
+void NativeAdrenoVm::link(uint32_t node)
+{
+    Mapping &m=mappings_[node-1];
+    m.priority=treePriority(next_handle_*UINT64_C(0x9e3779b97f4a7c15));
+    uint32_t *at=&root_;
+    while(*at && mappings_[*at-1].priority>=m.priority)at=m.iova<mappings_[*at-1].iova?&mappings_[*at-1].left:&mappings_[*at-1].right;
+    /* The subtree there splits at the new address into the node's two sides. */
+    uint32_t rest=*at,*below=&m.left,*above=&m.right;
+    while(rest) {
+        Mapping &r=mappings_[rest-1];
+        if(r.iova<m.iova) {*below=rest;below=&r.right;rest=*below;} else {*above=rest;above=&r.left;rest=*above;}
+    }
+    *below=*above=0;*at=node;
+}
+bool NativeAdrenoVm::unlink(uint32_t node)
+{
+    const Mapping &m=mappings_[node-1];
+    uint32_t *at=&root_;
+    while(*at && *at!=node)at=m.iova<mappings_[*at-1].iova?&mappings_[*at-1].left:&mappings_[*at-1].right;
+    if(!*at)return false;
+    uint32_t a=m.left,b=m.right;
+    while(a && b) {
+        if(mappings_[a-1].priority>=mappings_[b-1].priority) {*at=a;at=&mappings_[a-1].right;a=*at;}
+        else {*at=b;at=&mappings_[b-1].left;b=*at;}
+    }
+    *at=a?a:b;
+    return true;
+}
+/* A mapping's ranges as the page-table kit takes them; the caller has the room. */
+size_t NativeAdrenoVm::stage(const Mapping &m,ArmSmmu4KRange *out) const
+{
+    for(size_t i=0;i<m.spans;++i) {
+        const auto &span=m.memory->spans()[i];
+        out[i]={m.iova+span.offset,span.physical,span.bytes,m.permissions,m.writeback,m.shareability};
+    }
+    return m.spans;
+}
 IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t iova,
     unsigned permissions,unsigned writeback,unsigned shareability,uint64_t *handle)
 {
@@ -346,6 +437,12 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t 
     PhaseClock clock;
     const unsigned cls=aliasClass(permissions,writeback,shareability)&15;
     /* Room for the new spans staged past the table and for insert()'s copy of them. */
+    /* The tree needs only the new spans, and for the update that proves a whole region (its first) the other region's too. */
+    const unsigned peer=upper==0;
+    const bool first=tree_ && upper<2 && regions_[upper].state && !regions_[upper].state->generation && regions_[peer].arena;
+    if(tree_) {
+        if(memory && memory->spanCount() && !growRanges(memory->spanCount()+(first?spanCount():0)))return kIOReturnNoResources;
+    } else
     if(memory && memory->spanCount() && !growRanges(spanCount()+2*memory->spanCount()) &&
         !growRanges(spanCount()+memory->spanCount()))return kIOReturnNoResources;
     const bool exclusive=exclusivePages(memory,cls);
@@ -373,13 +470,16 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t 
     clock.lap(0,2);
     /* Every span in one table transaction, staged in the table's free tail (preflight checked the room). */
     const size_t spans=record->spans;
-    ArmSmmu4KRange *changes=ranges_+spanCount();
-    for(size_t i=0;i<spans;++i) {
-        const auto &span=memory->spans()[i];
-        changes[i]={iova+span.offset,span.physical,span.bytes,permissions,writeback,shareability};
-    }
+    ArmSmmu4KRange *changes=ranges_+(tree_?0:spanCount());
+    stage(*record,changes);
     ArmSmmu4KLiveRegion lower=region(0),high=region(1);ArmSmmu4KLiveResult update;
-    status=exclusive?
+    if(first) {
+        size_t n=0;
+        for(uint32_t k=nodeAt(0);k;k=nodeAfter(k))n+=stage(mappings_[k-1],changes+spans+n);
+        ArmSmmu4KLiveRegion &other=peer?high:lower;other.ranges=changes+spans;other.count=n;
+    }
+    /* tree_: preflight compared the new spans with every mapping of another class, which is what the kit's own pass would repeat. */
+    status=exclusive || tree_?
         ArmSmmu4KLiveMapContextBatchExclusive(&io_,streams_->bank,context_,lower.arena?&lower:nullptr,
             high.arena?&high:nullptr,upper,&visibility_[upper],changes,spans,budget_,&update):
         ArmSmmu4KLiveUpdateContextBatch(&io_,streams_->bank,context_,lower.arena?&lower:nullptr,
@@ -394,7 +494,11 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t 
     }
     if(status)return fail(status);
     clock.lap(0,3);
-    insert(spans,upper);record->mapped_spans=spans;result_.completed_spans=spans;
+    if(tree_) {
+        link((uint32_t)(record-mappings_)+1);class_spans_[cls]+=spans;
+        if(upper)upper_count_+=spans;else lower_count_+=spans;
+    } else insert(spans,upper);
+    record->mapped_spans=spans;result_.completed_spans=spans;
     if(memory->imported())import_spans_[cls]+=spans;
     clock.lap(0,4);clock.done(0,memory->bytes());
     {
@@ -427,9 +531,17 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
     clock.lap(1,2);
     /* The mapping's spans are consecutive in the table; unmap them in one transaction. */
     const size_t spans=record->spans;
-    const size_t at=rangeAt(record->iova);
-    if(at>=spanCount() || ranges_[at].iova!=record->iova || spans>spanCount()-at)return fail(ArmSmmu4KStateMismatch);
-    for(size_t i=0;i<spans;++i) {
+    const uint32_t node=(uint32_t)(record-mappings_)+1;
+    if(tree_ && nodeAt(record->iova)!=node) {
+        native_adreno_vm_tree_state[1]=native_adreno_vm_tree_state[1]+1;return fail(ArmSmmu4KStateMismatch);
+    }
+    /* tree_: the mapping's own spans, which the kit compares with every page-table entry before it clears one. map() made the room. */
+    const size_t at=tree_?0:rangeAt(record->iova);
+    if(tree_) {
+        if(spans>capacity_)return fail(ArmSmmu4KStateMismatch);
+        stage(*record,ranges_);
+    } else if(at>=spanCount() || ranges_[at].iova!=record->iova || spans>spanCount()-at)return fail(ArmSmmu4KStateMismatch);
+    for(size_t i=0;!tree_ && i<spans;++i) {
         const auto &span=record->memory->spans()[i];
         const ArmSmmu4KRange &r=ranges_[at+i];
         if(r.iova!=record->iova+span.offset || r.physical!=span.physical || r.bytes!=span.bytes ||
@@ -437,13 +549,19 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
             return fail(ArmSmmu4KStateMismatch);
     }
     ArmSmmu4KLiveRegion lower=region(0),high=region(1);ArmSmmu4KLiveResult update;
+    if(tree_) {ArmSmmu4KLiveRegion &own=upper?high:lower;own.ranges=ranges_;own.count=spans;}
     native_adreno_trace_stage=12;
     status=ArmSmmu4KLiveUpdateContextBatch(&io_,streams_->bank,context_,lower.arena?&lower:nullptr,
         high.arena?&high:nullptr,upper,&visibility_[upper],ranges_+at,spans,0,budget_,&update);
     native_adreno_trace_stage=13;
     if(status)return fail(status);
     clock.lap(1,3);
-    erase(at,spans,upper);record->mapped_spans=0;result_.completed_spans=spans;
+    if(tree_) {
+        if(!unlink(node)) {native_adreno_vm_tree_state[1]=native_adreno_vm_tree_state[1]+1;return fail(ArmSmmu4KStateMismatch);}
+        class_spans_[aliasClass(record->permissions,record->writeback,record->shareability)&15]-=spans;
+        if(upper)upper_count_-=spans;else lower_count_-=spans;
+    } else erase(at,spans,upper);
+    record->mapped_spans=0;result_.completed_spans=spans;
     native_adreno_trace_stage=14;
     clock.lap(1,4);
     if(record->memory->retireAfterQuiescence()!=kIOReturnSuccess)return fail(ArmSmmu4KStateMismatch);

@@ -42,6 +42,7 @@ class NativeAdrenoVm final {
         size_t spans=0,mapped_spans=0;
         unsigned permissions=0,writeback=0,shareability=0,jobs=0;
         uint32_t owner=0;   /* the client context that mapped it (setOwner), 0 the kernel */
+        uint32_t left=0,right=0,priority=0;   /* tree_: its node, children as mappings_ slot + 1 (0: none) */
     };
     uint32_t owner_=0;
     Mapping *mappings_=nullptr;
@@ -59,6 +60,13 @@ class NativeAdrenoVm final {
     /* The kit's physical-alias sort scratch (ArmSmmu4KLiveArena::alias_scratch) for this VM's regions: one entry per range, grown with
      * ranges_, as the smaller compared side never holds more ranges than the table. */
     uint32_t *alias_scratch_=nullptr;
+    /* gr2f (native_adreno_vm_tree, read once by attach): the mappings themselves are the sorted list, one node of a treap per mapping,
+     * ordered by address. A mapping is one gapless address interval and is only ever unmapped whole, so nothing splits a node. ranges_
+     * then holds no table, only the spans of the mapping being changed. Without it (as before) ranges_ is one sorted array with an entry
+     * per physical span, and every unmap moved all entries behind it: 2.4 million of 40 bytes, 7-9 ms per free under the driver's lock
+     * (m5-gr2e-on, 272 frees in 1.8 s). */
+    bool tree_=false;
+    uint32_t root_=0;
     size_t capacity_=0,lower_count_=0,upper_count_=0,objects_=0;
     /* Both tables grow on demand with no limit but memory (a VM per GPU process: most use a few hundred objects; a fixed table filled up
      * at 1024, then 4096 mappings: int-237, i567). */
@@ -85,6 +93,12 @@ class NativeAdrenoVm final {
     size_t rangeAt(uint64_t iova) const;
     void insert(size_t,unsigned);
     void erase(size_t,size_t,unsigned);
+    uint64_t lastByte(uint32_t node) const {const Mapping &m=mappings_[node-1];return m.iova+(m.memory->bytes()-1);}
+    uint32_t nodeAt(uint64_t iova) const;
+    uint32_t nodeAfter(uint32_t node) const;
+    void link(uint32_t node);
+    bool unlink(uint32_t node);
+    size_t stage(const Mapping &,ArmSmmu4KRange *) const;
     IOReturn preflight(const NativeAdrenoMemory *,unsigned,uint64_t,unsigned,unsigned,unsigned,bool exclusive) const;
     bool exclusivePages(const NativeAdrenoMemory *,unsigned cls) const;
 public:
