@@ -7,6 +7,7 @@
 #include "NativeAdrenoTurn.h"
 #include "NativeAdrenoHang.h"
 #include "NativeAdrenoCapture.h"
+#include "NativeAdrenoFault.h"
 
 /* IBs of one submission: a whole frame, so the ring prologue (cache flush, idle wait, thread switch) runs once per frame. */
 enum : size_t {NativeAdrenoSubmitMaxBuffers=128};
@@ -163,6 +164,10 @@ public:
     /* gr2: everything about the job on the hung fence, before the recovery touches it. Reads only, but for the two selectors (NativeAdrenoCapture.h).
      * False: no unfinished job. */
     bool capture(NacCapture *out);
+    /* gr2f-log: the record of a memory fault (NativeAdrenoFault.h). regs: what the board read. Reads memory only. part: NAF_WHO first, then NAF_JOB, then
+     * NAF_BUFFERS into the same record. False: not attached. */
+    bool fault(const NafRegs *regs,NafRecord *out,uint32_t part);
+    bool faultWords(NafRecord *o,uint32_t part);
     bool slowLook();                    /* gr2: one look at the job look_fence names */
     bool healthyLook(uint32_t *seen);   /* gr2: the one healthy sample, when a job has just begun */
     const NativeAdrenoVm *jobVm(uint32_t fence) {const Job *job=find(fence);return job?job->vm:nullptr;}

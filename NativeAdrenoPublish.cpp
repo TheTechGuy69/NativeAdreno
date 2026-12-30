@@ -344,6 +344,35 @@ extern "C" bool native_adreno_hang_capture(NacCapture *out)
     IOLockUnlock(g.lock);
     return ok;
 }
+/* gr2f-log: after a memory fault, before the board closes the service. Waits at most wait_ms for the driver's lock: closing must never hang on it.
+ * One part per call (NAF_WHO, NAF_JOB, NAF_BUFFERS), so the board saves each before the next. 0: done; 1: no driver; 2: the lock was never free. */
+extern "C" int native_adreno_fault_part(const NafRegs *regs,NafRecord *out,uint32_t part,uint32_t wait_ms)
+{
+    if(!regs || !out || !g.published || !g.lock || !g.submit || !g.ring)return 1;
+    for(uint32_t i=0;!IOLockTryLock(g.lock);++i) {if(i>=wait_ms)return 2;IOSleep(1);}
+    const bool ok=g.submit->fault(regs,out,part);
+    if(ok && part==NAF_WHO) {
+        strlcpy(out->name,out->vm?native_adreno_vm_owner(out->vm):"?",sizeof out->name);
+        for(uint32_t i=gVmNamesUsed;i-->0;)if(out->vm && gVmNames[i].vm==out->vm) {out->pid=gVmNames[i].pid;break;}
+        for(uint32_t i=0;i<out->others;++i)strlcpy(out->other[i].name,native_adreno_vm_owner(out->other[i].e.vm),sizeof out->other[i].name);
+    }
+    IOLockUnlock(g.lock);
+    return ok?0:1;
+}
+/* gr2's capture at a fault: the hang's own waits for the lock without a limit. */
+extern "C" int native_adreno_fault_regs(NacCapture *out,uint32_t wait_ms)
+{
+    if(!out || !g.published || !g.lock || !g.submit || !g.ring)return 1;
+    for(uint32_t i=0;!IOLockTryLock(g.lock);++i) {if(i>=wait_ms)return 2;IOSleep(1);}
+    const bool ok=!g.submit->poisoned() && g.submit->capture(out);
+    if(ok) {
+        const NativeAdrenoVm *vm=g.submit->jobVm(out->fence);
+        strlcpy(out->name,vm?native_adreno_vm_owner(vm):"?",sizeof out->name);
+        for(uint32_t i=gVmNamesUsed;i-->0;)if(gVmNames[i].vm==vm) {out->pid=gVmNames[i].pid;break;}
+    }
+    IOLockUnlock(g.lock);
+    return ok?0:1;
+}
 /* gr2: the board's looks (it prints and flushes a row before each). Under the lock; false: nothing touched. */
 extern "C" bool native_adreno_slow_look(void)
 {

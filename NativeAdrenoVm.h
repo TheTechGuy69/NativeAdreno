@@ -165,6 +165,10 @@ public:
     uint64_t handleAt(uint64_t iova) const;
     /* G8b-1 (b0): the live mapping over a GPU address: its handle, base, bytes and owner context; false when none covers it. Reads only. */
     bool mappingAt(uint64_t iova,uint64_t *handle,uint64_t *base,uint64_t *bytes,uint32_t *owner) const;
+    /* gr2f-log: the live mappings one by one (index below liveSlots(); false: an empty slot), and words of one of them as DRAM holds them. */
+    size_t liveSlots() const {return attached_ && mappings_?high_:0;}
+    bool liveAt(size_t index,uint64_t *handle,uint64_t *iova,uint64_t *bytes) const;
+    bool readLive(size_t index,size_t offset,uint32_t *out,size_t count) const;
     /* Only a scheduler's actual successful GPU completion may call this.
      * A timeout, interrupt bit alone or CPU-written timestamp is insufficient. */
     IOReturn retireJobAfterCompletion(uint64_t handle);

@@ -903,6 +903,95 @@ bool NativeAdrenoSubmit::capture(NacCapture *o)
     o->ok=r.ok && job;
     return true;
 }
+/* gr2f-log: called once, for a fault the board found. The job: the oldest unfinished one whose page table the hardware held at the fault, else the oldest. */
+extern "C" {volatile uint32_t native_adreno_stall_fault[32];}   /* the newer upstream driver's name and layout (naf_stall_fault) */
+bool NativeAdrenoSubmit::fault(const NafRegs *regs,NafRecord *o,uint32_t part)
+{
+    if(!regs || !o || part>=NAF_PARTS)return false;
+    if(part!=NAF_WHO)return attached_ && faultWords(o,part);
+    memset(o,0,sizeof *o);o->regs=*regs;
+    if(!attached_)return false;
+    const uint64_t from=native_adreno_vm_now_us?native_adreno_vm_now_us():0,far=naf_far(regs);
+    const bool read=!ring_->fenceValue(&o->done);
+    o->last=ring_->lastSubmitted();o->table=(uint64_t)regs->ttbr_hi<<32|regs->ttbr_lo;
+    const Job *job=nullptr;
+    for(uint32_t f=o->done+1;read && f && f<=o->last;++f) {
+        const Job *j=find(f);
+        if(!j || !j->vm)continue;
+        ++o->waiting;
+        if(!job)job=j;
+        if(!o->same_table && o->table && j->vm->ttbr0()==o->table) {job=j;o->same_table=1;}
+    }
+    const NativeAdrenoVm *const own=job?job->vm:nullptr;
+    if(job) {
+        o->job=1;o->fence=job->fence;o->context=job->context;o->tag=job->tag;o->vm=own;
+        o->age_ms=job->since_us && from>job->since_us?(from-job->since_us)/1000:0;
+    }
+    for(uint32_t i=0;i<NAF_HALVES;++i) {
+        NafLook &l=o->look[i];l.at=far+((uint64_t)i<<32);
+        if(!own)continue;
+        l.live=own->mappingAt(l.at,&l.handle,&l.base,&l.bytes,&l.owner);
+        l.history=(uint32_t)nac_life_at(&native_adreno_life,own,l.at,&l.last);
+    }
+    const uint32_t old=native_adreno_life.count>NAC_LIFE?native_adreno_life.count-NAC_LIFE:0;
+    for(uint32_t k=native_adreno_life.count;k-->old && o->others<NAF_OTHERS;) {   /* other processes: as reported, and one half higher */
+        const NacLife &e=native_adreno_life.e[k%NAC_LIFE];
+        if(e.vm==own)continue;
+        for(uint32_t i=0;i<2;++i)if(nac_overlap(e.iova,e.bytes,far+((uint64_t)i<<32),4)) {NafOther &x=o->other[o->others++];x.half=i;x.e=e;break;}
+    }
+    naf_ranges(o);
+    if(native_adreno_vm_now_us)o->us=(uint32_t)(native_adreno_vm_now_us()-from);
+    return true;
+}
+/* The parts that read much memory. The lock was free in between, so the job is looked up again: gone is said, never guessed. */
+bool NativeAdrenoSubmit::faultWords(NafRecord *o,uint32_t part)
+{
+    if(!o->job)return true;   /* nothing unfinished: said in the first part */
+    const uint64_t from=native_adreno_vm_now_us?native_adreno_vm_now_us():0;
+    const Job *const job=find(o->fence);
+    if(!job || !job->vm || job->vm!=o->vm) {o->gone=1;return true;}
+    const NativeAdrenoVm *const own=job->vm;
+    if(part==NAF_JOB) {
+        for(size_t i=0;i+3<job->word_count;i+=4) {
+            if(((job->words[i]>>16)&0x7f)!=SubmitIndirectBuffer)break;   /* the injected wait */
+            naf_push(o,nac_u64(job->words+i+1),job->words[i+3]&0xfffffu,NAF_IB,0);
+        }
+        for(uint32_t s=0;s<o->segs;++s) {   /* grows while it runs */
+            NafSeg &g=o->seg[s];
+            const uint32_t room=NAF_CMD-o->words;
+            g.first=o->words;g.n=g.words<room?g.words:room;
+            if(!g.n || own->peekWordsUncached(g.at,o->cmd+g.first,g.n)) {g.n=0;g.unread=1;++o->unread;continue;}
+            if(g.n<g.words)++o->unread;
+            o->words+=g.n;
+            naf_scan(o,o->cmd+g.first,g.n,0,g.n,g.at,g.kind,s);
+            naf_follow(o,s);
+        }
+        naf_stall_fault(o,o->stall_fault);
+        for(unsigned i=0;i<32;++i)native_adreno_stall_fault[i]=o->stall_fault[i];
+    } else {
+        /* The other live buffers: descriptors and constants the words only point to. The last 8 words of a piece are kept for the next. */
+        static uint32_t piece[1032];
+        for(size_t i=0;i<own->liveSlots();++i) {
+            uint64_t handle=0,base=0,bytes=0;
+            if(!own->liveAt(i,&handle,&base,&bytes))continue;
+            if(bytes>NAF_SMALL) {++o->buffers_big;continue;}
+            if(native_adreno_vm_now_us && native_adreno_vm_now_us()-from>NAF_SCAN_US) {++o->buffers_late;continue;}
+            const uint32_t words=(uint32_t)(bytes/4);uint32_t kept=0,at=0;bool bad=false;
+            while(at<words) {
+                const uint32_t n=words-at<1024?words-at:1024;
+                if(!own->readLive(i,4ull*at,piece+kept,n)) {bad=true;break;}
+                const uint32_t have=kept+n;const bool end=at+n==words;
+                naf_scan(o,piece,have,kept?kept-4:0,end?have:have-4,base+4ull*(at-kept),NAF_BUFFER,(uint32_t)handle);
+                at+=n;
+                if(!end) {memmove(piece,piece+have-8,32);kept=8;}
+            }
+            if(bad)++o->buffers_unread;else ++o->buffers;
+            o->searched+=4ull*at;
+        }
+    }
+    if(native_adreno_vm_now_us)o->us+=(uint32_t)(native_adreno_vm_now_us()-from);
+    return true;
+}
 /* G8b-4: what the GPU's turns look like now, for the overdue-swap row (NativeGOPPresenter.cpp) and -816 (AmethystGpuLive.cpp). part 0: the
  * owner, the drain running, the waiters, the display's last submit, the fences; part 1: the jobs of the last 16 submissions not done yet
  * (oldest first: whose work the GPU runs before a newer one). Read without the driver's lock: a log line, values may be a moment apart. */

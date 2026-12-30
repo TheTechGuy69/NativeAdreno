@@ -787,6 +787,31 @@ bool NativeAdrenoVm::mappingAt(uint64_t iova,uint64_t *handle,uint64_t *base,uin
     }
     return false;
 }
+bool NativeAdrenoVm::liveAt(size_t index,uint64_t *handle,uint64_t *iova,uint64_t *bytes) const
+{
+    if(index>=liveSlots() || !mappings_[index].memory)return false;
+    *handle=mappings_[index].handle;*iova=mappings_[index].iova;*bytes=mappings_[index].memory->bytes();return true;
+}
+bool NativeAdrenoVm::readLive(size_t index,size_t offset,uint32_t *out,size_t count) const
+{
+    if(index>=liveSlots() || !mappings_[index].memory || (offset&3) || !count)return false;
+    const NativeAdrenoMemory &m=*mappings_[index].memory;
+    if(offset>m.bytes() || 4*count>m.bytes()-offset)return false;
+    if(m.mapping()) {
+        const size_t first=offset&~(size_t)4095,bytes=((offset+4*count+4095)&~(size_t)4095)-first;
+        if(NativeAdrenoMaintainOwnedPages(static_cast<unsigned char *>(m.mapping())+first,bytes,NativeAdrenoCleanInvalidate))return false;
+        for(size_t k=0;k<count;++k)out[k]=static_cast<const volatile uint32_t *>(m.mapping())[offset/4+k];
+        return true;
+    }
+    if(!native_adreno_dram_read32)return false;
+    size_t k=0;
+    for(size_t j=0;j<m.spanCount() && k<count;++j) {   /* the spans are in order of their offset */
+        const auto &span=m.spans()[j];
+        for(size_t at=offset+4*k;k<count && at>=span.offset && at-span.offset<span.bytes;at=offset+4*++k)
+            if(native_adreno_dram_read32(span.physical+(at-span.offset),&out[k]))return false;
+    }
+    return k==count;
+}
 IOReturn NativeAdrenoVm::faultState(uint32_t out[4]) const
 {
     if(!out || !attached_ || poisoned_)return kIOReturnBadArgument;
