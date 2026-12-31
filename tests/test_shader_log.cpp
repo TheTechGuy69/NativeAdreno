@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: MIT
+#include "../NativeAdrenoShaderLog.h"
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <thread>
+#include <vector>
+static void need(bool ok,const char *what) {if(!ok) {std::printf("FAIL %s\n",what);std::exit(1);}}
+using L=NativeAdrenoShaderLog;
+static uint32_t miss(L &l,uint32_t n,const char *who="backboardd",uint32_t hits=0)
+{const NativeAdrenoAbiShaderNote q={NSL_MISS,n,n*3+1,n^0x5a5a,n%7?0u:9u,hits};return nsl_note(&l,who,&q,sizeof q);}
+static bool whole(const NativeAdrenoShaderRow &r) {return r.us==r.hash*3+1 && r.bytes==(r.hash^0x5a5a) && r.status==(r.hash%7?0u:9u);}
+int main(int argc,char **argv)
+{
+    NativeAdrenoShaderRow r[NSL_ROWS];NativeAdrenoShaderTotals t;
+    if(argc<2 || strcmp(argv[1],"threads")) {
+        {auto l=std::make_unique<L>();need(miss(*l,1)==NSL_OFF && !l->head && !l->misses,"off: refused, nothing kept");}
+        auto l=std::make_unique<L>();nsl_setup(l.get());
+        NativeAdrenoAbiShaderNote q={NSL_HITS,0,0,0,0,32};
+        need(nsl_note(l.get(),"x",&q,23)==NSL_ARGUMENT && nsl_note(l.get(),"x",&q,25)==NSL_ARGUMENT && nsl_note(l.get(),"x",nullptr,24)==NSL_ARGUMENT,"size");
+        q.kind=3;need(nsl_note(l.get(),"x",&q,24)==NSL_ARGUMENT && !l->hits,"kind");
+        q.kind=NSL_HITS;need(nsl_note(l.get(),"x",&q,24)==NSL_OK && !l->head && l->hits==32,"hits are only counted");
+        need(miss(*l,5,"backboardd",8)==NSL_OK && miss(*l,7,"a process with a long name")==NSL_OK && miss(*l,8,nullptr)==NSL_OK,"kept");
+        need(!nsl_read(l.get(),r,NSL_ROWS,&t),"only what was there at the last look");
+        need(nsl_read(l.get(),r,NSL_ROWS,&t)==3 && r[0].hash==5 && whole(r[0]) && whole(r[1]) && !strcmp(r[0].name,"backboardd") && !strcmp(r[1].name,"a process with ") && !r[2].name[0],"rows");
+        need(t.misses==3 && t.us==16+22+25 && t.hits==40 && !t.lost,"totals");
+        need(!nsl_read(l.get(),r,NSL_ROWS,&t),"each row once");
+        for(uint32_t i=0;i<NSL_ROWS+10;++i)miss(*l,100+i);   // ten too many: the oldest go
+        nsl_read(l.get(),r,0,&t);
+        need(nsl_read(l.get(),r,4,&t)==4 && r[0].hash==110 && t.lost==10,"the oldest are overwritten and counted");
+        need(nsl_read(l.get(),r,NSL_ROWS,&t)==NSL_ROWS-4 && r[0].hash==114 && r[NSL_ROWS-5].hash==100+NSL_ROWS+9 && t.lost==10,"a few at a time, in order");
+        {   // a writer that got stuck in its place: nobody waits, the next one there gives up, both count as lost
+            auto s=std::make_unique<L>();nsl_setup(s.get());
+            s->row[0].stamp=1;s->head=1;
+            for(uint32_t i=1;i<=NSL_ROWS;++i)need(miss(*s,i)==NSL_OK,"stuck: answers");
+            need(s->row[0].stamp==1 && !s->row[0].word[2],"stuck: its place is left alone");
+            nsl_read(s.get(),r,0,&t);need(nsl_read(s.get(),r,NSL_ROWS,&t)==NSL_ROWS-1 && t.lost==2,"stuck: both lost");
+        }
+        {   // a writer from a lap ago must not overwrite a newer row
+            auto s=std::make_unique<L>();nsl_setup(s.get());s->row[0].stamp=2*NSL_ROWS+2;miss(*s,1);need(s->row[0].stamp==2*NSL_ROWS+2,"a newer row stays");
+        }
+        {   // a row that is overwritten while it is read (the test cannot stop there): the stamp says so
+            auto s=std::make_unique<L>();nsl_setup(s.get());miss(*s,1);nsl_read(s.get(),r,0,&t);s->row[0].stamp=2*NSL_ROWS+1;
+            need(!nsl_read(s.get(),r,1,&t) && t.lost==1,"a row in work is not shown");
+        }
+        std::puts("ok");return 0;
+    }
+    constexpr unsigned kThreads=6,kEach=60000;   // about 100 times round
+    auto l=std::make_unique<L>();nsl_setup(l.get());
+    std::atomic<unsigned> left{kThreads};std::vector<std::thread> w;std::vector<unsigned char> seen(kThreads*kEach);
+    uint64_t got=0;
+    for(unsigned k=0;k<kThreads;++k)w.emplace_back([&,k] {for(unsigned i=0;i<kEach;++i) {miss(*l,k*kEach+i,"SpringBoard",1);if(i%512==0)std::this_thread::yield();}left.fetch_sub(1);});
+    const auto take=[&](unsigned n) {for(unsigned i=0;i<n;++i) {need(whole(r[i]) && !strcmp(r[i].name,"SpringBoard"),"threads: a mixed row");need(r[i].hash<seen.size() && !seen[r[i].hash]++,"threads: twice");}got+=n;};
+    while(left.load())take(nsl_read(l.get(),r,NSL_ROWS,&t));
+    for(auto &x:w)x.join();
+    for(int i=0;i<3;++i)take(nsl_read(l.get(),r,NSL_ROWS,&t));
+    need(t.misses==kThreads*kEach && t.hits==kThreads*kEach && got+t.lost==t.misses && got>=NSL_ROWS/2,"threads: read + lost = all");
+    std::printf("ok read %llu lost %llu\n",(unsigned long long)got,(unsigned long long)t.lost);
+}

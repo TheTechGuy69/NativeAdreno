@@ -25,6 +25,7 @@
 #include "NativeAdrenoDiag.h"
 #include "NativeAdrenoGpuContext.h"
 #include "NativeAdrenoPluginChoice.h"
+#include "NativeAdrenoShaderLog.h"
 
 extern "C" void proc_selfname(char *, int);
 extern "C" volatile uint32_t native_adreno_table_switches[8];
@@ -176,6 +177,12 @@ extern "C" int native_adreno_plugin_tick(uint64_t faults,uint64_t hangs,NativeAd
     IOLockUnlock(lock);
     return why;
 }
+
+/* g9a: the shaders NativeMetal compiled itself (NativeAdrenoShaderLog.h). The board switches it on; until then the call is refused. */
+static NativeAdrenoShaderLog gShaderLog;
+extern "C" void native_adreno_shader_log_setup(void) {nsl_setup(&gShaderLog);}
+extern "C" unsigned native_adreno_shader_log_read(NativeAdrenoShaderRow *out,unsigned most,NativeAdrenoShaderTotals *totals)
+{return nsl_read(&gShaderLog,out,most,totals);}
 
 /* Why the latest mount of a connection failed: [0] 1 no address space, 2 the core's open, 3 the window scope; [1] its IOReturn; [2] the queue base; [3] failures so far. */
 volatile uint32_t native_adreno_mount_fail[4];
@@ -1145,6 +1152,10 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
         if(header[1]==0xffffffffu) {
             native_adreno_metal_diag.probes=native_adreno_metal_diag.probes+1;
             return kIOReturnSuccess;
+        }
+        if(header[1]==NativeAdrenoMethodShaderNote) {   /* before everything that takes a lock, noteStatus too: it comes from the drawing path */
+            const uint32_t kept=arguments->structureOutputSize?uint32_t(NSL_ARGUMENT):nsl_note(&gShaderLog,name_,header+2,arguments->structureInputSize-8);
+            return kept==NSL_OK?kIOReturnSuccess:kept==NSL_OFF?kIOReturnUnsupported:kIOReturnBadArgument;
         }
         native_adreno_metal_diag.tunnel_calls=native_adreno_metal_diag.tunnel_calls+1;
         const IOReturn tunneled=run(header[1],reinterpret_cast<const uint8_t *>(arguments->structureInput)+8,
