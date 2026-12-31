@@ -163,6 +163,7 @@ static bool native_adreno_plugin_open(const char *name)
     IOLockUnlock(lock);
     return yes;
 }
+extern "C" volatile uint32_t native_adreno_hang_fence;   /* below: set before a hang is counted */
 /* The board, once a second: the reason for the way back (0 none), a copy of the state for its rows, and the processes to end now. */
 extern "C" int native_adreno_plugin_tick(uint64_t faults,uint64_t hangs,NativeAdrenoPluginChoice *seen,int pid[2],const char *name[2],unsigned *victims)
 {
@@ -171,7 +172,7 @@ extern "C" int native_adreno_plugin_tick(uint64_t faults,uint64_t hangs,NativeAd
     if(!lock || !seen || !victims)return 0;
     const uint64_t now=pluginMs(),frames=*gPluginFrames;
     IOLockLock(lock);
-    const int why=npc_tick(&gPlugin,now,frames,faults,hangs);
+    const int why=npc_tick(&gPlugin,now,frames,faults,hangs,native_adreno_hang_fence);
     *victims=npc_victims(&gPlugin,now,pid,name);
     *seen=gPlugin;
     IOLockUnlock(lock);
