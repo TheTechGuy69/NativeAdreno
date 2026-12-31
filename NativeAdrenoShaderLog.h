@@ -3,22 +3,22 @@
 #define NATIVE_ADRENO_SHADER_LOG_H
 /* g9a (UniXNU amethyst PLAN-gpu-G9.md 15): which shaders NativeMetal had to compile on the phone. Call 0x4d42, one row per compiled shader: a number
  * made from its cache key, the time, the size, the status; the process name comes from the connection. Shaders from a cache are only counted. No shader
- * text, no function or file name.
+ * text, no function or file name. Kinds 3 and 4: a pipeline or a texture that it refused: value, why and where (NMV2RefusalNote.h there), a row as well.
  * Fixed ring, no allocation, no lock, nothing waits: a writer takes the next place and the oldest row is overwritten; if another writer still has that
  * place, the row is given up. The one reader (the board, once a second) reads only places handed out before its last look, so each row was either
  * complete by then or counts as lost, exactly once. Without nsl_setup every call is refused. Host test: tests/test_shader_log.cpp. */
 #include <stdint.h>
 #include <string.h>
-enum : uint32_t {NativeAdrenoMethodShaderNote=0x4d42,NSL_ROWS=512,NSL_MISS=1,NSL_HITS=2};
+enum : uint32_t {NativeAdrenoMethodShaderNote=0x4d42,NSL_ROWS=512,NSL_MISS=1,NSL_HITS=2,NSL_PIPELINE=3,NSL_TEXTURE=4,NSL_REFUSED=0x80000000u};
 enum NativeAdrenoShaderNoteResult : uint32_t {NSL_OK=0,NSL_OFF,NSL_ARGUMENT};
-struct NativeAdrenoAbiShaderNote {uint32_t kind,hash,us,bytes,status,hits;};   /* hits: since this process's last note */
+struct NativeAdrenoAbiShaderNote {uint32_t kind,hash,us,bytes,status,hits;};   /* hits: since this process's last note. Refused: hash the value, us why, bytes where */
 static_assert(sizeof(NativeAdrenoAbiShaderNote)==24,"NativeMetal ABI, call 0x4d42");
-struct NativeAdrenoShaderRow {char name[16]; uint32_t hash,us,bytes,status;};
+struct NativeAdrenoShaderRow {char name[16]; uint32_t hash,us,bytes,status;};   /* status: NSL_REFUSED + kind when it is not a compiled shader */
 static_assert(sizeof(NativeAdrenoShaderRow)==32,"four words");
-struct NativeAdrenoShaderTotals {uint64_t misses,us,hits,lost;};
+struct NativeAdrenoShaderTotals {uint64_t misses,us,hits,lost,refused;};
 struct NativeAdrenoShaderLog {
     uint32_t on;
-    uint64_t head,misses,us,hits;
+    uint64_t head,misses,us,hits,refused;
     struct {uint64_t stamp,word[4];} row[NSL_ROWS];   /* stamp: 2n+1 while row n is written, 2n+2 when it is complete */
     uint64_t next,ready,lost;                         /* the reader's own */
 };
@@ -29,14 +29,18 @@ static inline uint32_t nsl_note(NativeAdrenoShaderLog *l,const char *name,const 
     NativeAdrenoAbiShaderNote q;
     if(!input || size!=sizeof q)return NSL_ARGUMENT;
     memcpy(&q,input,sizeof q);
-    if(q.kind!=NSL_MISS && q.kind!=NSL_HITS)return NSL_ARGUMENT;
+    if(q.kind<NSL_MISS || q.kind>NSL_TEXTURE)return NSL_ARGUMENT;
     __atomic_fetch_add(&l->hits,q.hits,__ATOMIC_RELAXED);
     if(q.kind==NSL_HITS)return NSL_OK;
-    __atomic_fetch_add(&l->misses,1u,__ATOMIC_RELAXED);
-    __atomic_fetch_add(&l->us,q.us,__ATOMIC_RELAXED);
+    const bool refused=q.kind!=NSL_MISS;
+    if(refused)__atomic_fetch_add(&l->refused,1u,__ATOMIC_RELAXED);
+    else {
+        __atomic_fetch_add(&l->misses,1u,__ATOMIC_RELAXED);
+        __atomic_fetch_add(&l->us,q.us,__ATOMIC_RELAXED);
+    }
     NativeAdrenoShaderRow r={};
     for(unsigned i=0;name && i<sizeof r.name-1 && name[i];++i)r.name[i]=name[i];
-    r.hash=q.hash;r.us=q.us;r.bytes=q.bytes;r.status=q.status;
+    r.hash=q.hash;r.us=q.us;r.bytes=q.bytes;r.status=refused?NSL_REFUSED|q.kind:q.status&~NSL_REFUSED;
     uint64_t word[4];
     memcpy(word,&r,sizeof word);
     const uint64_t n=__atomic_fetch_add(&l->head,1u,__ATOMIC_RELAXED),busy=2*n+1;
@@ -66,7 +70,7 @@ static inline unsigned nsl_read(NativeAdrenoShaderLog *l,NativeAdrenoShaderRow *
         memcpy(&out[n++],word,sizeof word);
     }
     t->misses=__atomic_load_n(&l->misses,__ATOMIC_RELAXED);t->us=__atomic_load_n(&l->us,__ATOMIC_RELAXED);
-    t->hits=__atomic_load_n(&l->hits,__ATOMIC_RELAXED);t->lost=l->lost;
+    t->hits=__atomic_load_n(&l->hits,__ATOMIC_RELAXED);t->lost=l->lost;t->refused=__atomic_load_n(&l->refused,__ATOMIC_RELAXED);
     return n;
 }
 #endif

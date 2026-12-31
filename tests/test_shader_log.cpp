@@ -19,7 +19,7 @@ int main(int argc,char **argv)
         auto l=std::make_unique<L>();nsl_setup(l.get());
         NativeAdrenoAbiShaderNote q={NSL_HITS,0,0,0,0,32};
         need(nsl_note(l.get(),"x",&q,23)==NSL_ARGUMENT && nsl_note(l.get(),"x",&q,25)==NSL_ARGUMENT && nsl_note(l.get(),"x",nullptr,24)==NSL_ARGUMENT,"size");
-        q.kind=3;need(nsl_note(l.get(),"x",&q,24)==NSL_ARGUMENT && !l->hits,"kind");
+        for(uint32_t k:{0u,5u,0x80000001u,0xffffffffu}) {q.kind=k;need(nsl_note(l.get(),"x",&q,24)==NSL_ARGUMENT && !l->hits && !l->head,"kind");}
         q.kind=NSL_HITS;need(nsl_note(l.get(),"x",&q,24)==NSL_OK && !l->head && l->hits==32,"hits are only counted");
         need(miss(*l,5,"backboardd",8)==NSL_OK && miss(*l,7,"a process with a long name")==NSL_OK && miss(*l,8,nullptr)==NSL_OK,"kept");
         need(!nsl_read(l.get(),r,NSL_ROWS,&t),"only what was there at the last look");
@@ -30,6 +30,13 @@ int main(int argc,char **argv)
         nsl_read(l.get(),r,0,&t);
         need(nsl_read(l.get(),r,4,&t)==4 && r[0].hash==110 && t.lost==10,"the oldest are overwritten and counted");
         need(nsl_read(l.get(),r,NSL_ROWS,&t)==NSL_ROWS-4 && r[0].hash==114 && r[NSL_ROWS-5].hash==100+NSL_ROWS+9 && t.lost==10,"a few at a time, in order");
+        {   // refused: a row of its own kind, not counted as compiled; a compiled one cannot look refused
+            auto s=std::make_unique<L>();nsl_setup(s.get());
+            for(const NativeAdrenoAbiShaderNote &n:{NativeAdrenoAbiShaderNote{NSL_PIPELINE,550,1,0,0,3},{NSL_TEXTURE,551,8,0,7,0},{NSL_MISS,9,28,9^0x5a5a,0x80000003u,0}})need(nsl_note(s.get(),"backboardd",&n,sizeof n)==NSL_OK,"refused: taken");
+            nsl_read(s.get(),r,0,&t);
+            need(nsl_read(s.get(),r,NSL_ROWS,&t)==3 && r[0].hash==550 && r[0].us==1 && r[0].status==(NSL_REFUSED|NSL_PIPELINE) && r[1].hash==551 && r[1].us==8 && r[1].status==(NSL_REFUSED|NSL_TEXTURE) && r[2].status==3,"refused: rows");
+            need(t.refused==2 && t.misses==1 && t.us==28 && t.hits==3,"refused: totals");
+        }
         {   // a writer that got stuck in its place: nobody waits, the next one there gives up, both count as lost
             auto s=std::make_unique<L>();nsl_setup(s.get());
             s->row[0].stamp=1;s->head=1;
