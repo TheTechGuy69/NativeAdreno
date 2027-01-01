@@ -19,7 +19,7 @@ int main(int argc,char **argv)
         auto l=std::make_unique<L>();nsl_setup(l.get());
         NativeAdrenoAbiShaderNote q={NSL_HITS,0,0,0,0,32};
         need(nsl_note(l.get(),"x",&q,23)==NSL_ARGUMENT && nsl_note(l.get(),"x",&q,25)==NSL_ARGUMENT && nsl_note(l.get(),"x",nullptr,24)==NSL_ARGUMENT,"size");
-        for(uint32_t k:{0u,5u,0x80000001u,0xffffffffu}) {q.kind=k;need(nsl_note(l.get(),"x",&q,24)==NSL_ARGUMENT && !l->hits && !l->head,"kind");}
+        for(uint32_t k:{0u,7u,0x80000001u,0xffffffffu}) {q.kind=k;need(nsl_note(l.get(),"x",&q,24)==NSL_ARGUMENT && !l->hits && !l->head,"kind");}
         q.kind=NSL_HITS;need(nsl_note(l.get(),"x",&q,24)==NSL_OK && !l->head && l->hits==32,"hits are only counted");
         need(miss(*l,5,"backboardd",8)==NSL_OK && miss(*l,7,"a process with a long name")==NSL_OK && miss(*l,8,nullptr)==NSL_OK,"kept");
         need(!nsl_read(l.get(),r,NSL_ROWS,&t),"only what was there at the last look");
@@ -36,6 +36,19 @@ int main(int argc,char **argv)
             nsl_read(s.get(),r,0,&t);
             need(nsl_read(s.get(),r,NSL_ROWS,&t)==3 && r[0].hash==550 && r[0].us==1 && r[0].status==(NSL_REFUSED|NSL_PIPELINE) && r[1].hash==551 && r[1].us==8 && r[1].status==(NSL_REFUSED|NSL_TEXTURE) && r[2].status==3,"refused: rows");
             need(t.refused==2 && t.misses==1 && t.us==28 && t.hits==3,"refused: totals");
+        }
+        {   // g9a-nm-fix-2: the switches for videos, and rows about them
+            auto s=std::make_unique<L>();const auto say=[&](uint32_t kind,uint32_t hash,uint32_t status=0) {const NativeAdrenoAbiShaderNote n={kind,hash,2,3,status,9};return nsl_note(s.get(),"backboardd",&n,sizeof n);};
+            need(say(NSL_ASK,0)==NSL_OFF && say(NSL_TOLD,1)==NSL_OFF,"video: all off");
+            nsl_setup(s.get());for(uint32_t i=0;i<40;++i)need(say(NSL_ASK,i)==NSL_OFF,"video: off with the shader rows on");
+            need(say(NSL_TOLD,1)==NSL_OFF && !s->head && !s->hits,"video: no row");
+            s=std::make_unique<L>();nsl_pictures(s.get(),5);
+            for(uint32_t i=0;i<40;++i)need(say(NSL_ASK,i)==(i==0 || i==2?NSL_OK:NSL_OFF),"video: each switch for itself");
+            need(say(NSL_ASK,0xffffffffu)==NSL_OFF && !s->head,"video: a question is no row");
+            need(say(NSL_MISS,1)==NSL_OFF && say(NSL_HITS,1)==NSL_OFF && say(NSL_TEXTURE,1)==NSL_OFF && say(7,1)==NSL_OFF && !s->head && !s->misses && !s->hits && !s->refused,"video: shader rows stay off");
+            need(say(NSL_TOLD,77,0xff123456u)==NSL_OK,"video: told");nsl_setup(s.get());need(say(NSL_MISS,1,0xfffffff7u)==NSL_OK && say(7,1)==NSL_ARGUMENT,"video: beside a shader");
+            nsl_read(s.get(),r,0,&t);need(nsl_read(s.get(),r,NSL_ROWS,&t)==2 && r[0].hash==77 && r[0].us==2 && r[0].bytes==3 && r[0].status==0x57123456u && nsl_picture(r[0]) && !nsl_picture(r[1]) && !strcmp(r[0].name,"backboardd"),"video: row");
+            need(t.misses==1 && t.hits==9 && !t.refused,"video: in no total");
         }
         {   // a writer that got stuck in its place: nobody waits, the next one there gives up, both count as lost
             auto s=std::make_unique<L>();nsl_setup(s.get());

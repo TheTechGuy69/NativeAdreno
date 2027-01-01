@@ -183,6 +183,7 @@ extern "C" int native_adreno_plugin_tick(uint64_t faults,uint64_t hangs,NativeAd
 /* g9a: the shaders NativeMetal compiled itself (NativeAdrenoShaderLog.h). The board switches it on; until then the call is refused. */
 static NativeAdrenoShaderLog gShaderLog;
 extern "C" void native_adreno_shader_log_setup(void) {nsl_setup(&gShaderLog);}
+extern "C" void native_adreno_picture_setup(uint32_t switches) {nsl_pictures(&gShaderLog,switches);}   /* g9a-nm-fix-2 */
 extern "C" unsigned native_adreno_shader_log_read(NativeAdrenoShaderRow *out,unsigned most,NativeAdrenoShaderTotals *totals)
 {return nsl_read(&gShaderLog,out,most,totals);}
 
