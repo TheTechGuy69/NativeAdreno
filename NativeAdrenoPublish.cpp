@@ -26,6 +26,7 @@
 #include "NativeAdrenoGpuContext.h"
 #include "NativeAdrenoPluginChoice.h"
 #include "NativeAdrenoShaderLog.h"
+#include "NativeAdrenoLongWait.h"
 
 extern "C" void proc_selfname(char *, int);
 extern "C" volatile uint32_t native_adreno_table_switches[8];
@@ -941,6 +942,36 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
 /* Fence waits as the callers see them (int-147; method 6's own statistics count every poll): [0] waits, [1] us waited in total, [2] pauses
  * taken outside the connection lock, [3] the longest wait in us. */
 extern "C" {volatile uint64_t native_adreno_wait_outer[4];}
+/* g9a-nm-fix-1 (NativeAdrenoLongWait.h): the board's pause and power check for waits that may last longer than 50 ms; null = the loop
+ * before, unchanged. */
+extern "C" {const struct NativeAdrenoWaitBoard *volatile native_adreno_long_wait;struct NativeAdrenoWaitStats native_adreno_wait_stats;}
+extern "C" volatile uint32_t native_adreno_resets_begun;   /* NativeAdrenoSubmit.cpp recover() */
+/* LONG WAIT (the device repo's check-long-wait.py cuts this part and runCore's loop out and runs them) */
+struct LongWaitHost {
+    AGXDeviceUserClient *connection;NativeAdrenoAbiWaitFence request;void *output;size_t output_size;const NativeAdrenoWaitBoard *board;
+    bool tryLock() {return IOLockTryLock(g.lock);}
+    void unlock() {IOLockUnlock(g.lock);}
+    bool live() {return connection->live_;}
+    uint32_t resets() {return native_adreno_resets_begun;}
+    int poll() {return connection->core_->dispatch(NativeAdrenoMethodWaitFence,&request,sizeof(request),output,output_size,&g.clock);}
+    uint64_t now() {return g.clock.now_us(g.clock.cookie);}
+    uint32_t awake() {return board->awake();}
+    uint32_t pause(uint64_t waited) {return board->pause(waited);}
+};
+static IOReturn longWait(AGXDeviceUserClient *connection,const NativeAdrenoAbiWaitFence &request,void *output,size_t output_size,const NativeAdrenoWaitBoard *board,
+    uint64_t *waited)
+{
+    LongWaitHost host{connection,request,output,output_size,board};
+    const uint64_t limit_us=request.timeout_ns/1000;
+    host.request.timeout_ns=0;
+    int status=kIOReturnTimeout;
+    switch(nativeAdrenoLongWait(host,limit_us,kIOReturnTimeout,&status,waited,&native_adreno_wait_stats)) {
+        case NAW_DONE:case NAW_TIME:case NAW_ERROR:return status;
+        case NAW_CLOSED:case NAW_STOPPED:return kIOReturnNotReady;
+        default:return kIOReturnAborted;
+    }
+}
+/* LONG WAIT END */
 /* G7f-2a: map waits run outside the lock (runCore): [0] maps that waited for a zombie, [1] of them passed after more than 500 ms (refused before
  * G7f-2a), [2] the longest wait in ms. native_adreno_map_slow_ms: those slow waits' lengths, the newest 8. A refusal comes only after 2 s. */
 enum : uint32_t {NativeAdrenoMapZombieMs=2000};
@@ -970,9 +1001,10 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         NativeAdrenoAbiWaitFence poll{};
         memcpy(&poll,input,sizeof(poll));
         const uint64_t timeout_us=poll.timeout_ns/1000,began=g.clock.now_us(g.clock.cookie);
-        poll.timeout_ns=0;
         uint64_t waited=0;
-        for(;;) {
+        const NativeAdrenoWaitBoard *const board=native_adreno_long_wait;
+        if(board && timeout_us)status=longWait(connection,poll,output,output_size,board,&waited);
+        else for(poll.timeout_ns=0;;) {
             /* The connection's own core while it is live; a close that ran between two polls ends the wait. */
             IOLockLock(g.lock);
             status=connection->live_?connection->core_->dispatch(method,&poll,sizeof(poll),output,output_size,&g.clock):kIOReturnNotReady;

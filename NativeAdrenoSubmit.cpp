@@ -12,6 +12,7 @@ enum : uint32_t {SubmitIndirectBuffer=0x3f,SubmitIbWords=3,
     SubmitAuditBytes=256u*1024u};   /* IB bytes the write-combine audit compares per submission */
 extern "C" {volatile uint32_t native_adreno_coherence[8];}
 /* IBs per submission: [0] submissions, [1] IBs, [2] the most in one, [3] submissions with more than 16 (one frame was several before). */
+extern "C" {volatile uint32_t native_adreno_resets_begun;}   /* g9a-nm-fix-1: a fence wait under way ends with an error when this counts up */
 extern "C" {volatile uint32_t native_adreno_recovery_on,native_adreno_alive[7],native_adreno_bans[3];}   /* GR-1b, NativeAdrenoSubmit.h */
 extern "C" {volatile uint32_t native_adreno_watch;struct NacIo native_adreno_capture_io;struct NacLifeLog native_adreno_life;struct NacWatch native_adreno_watched;}   /* gr2 */
 extern "C" void native_adreno_note_job(const void *vm) __attribute__((weak));   /* NativeAdrenoPublish.cpp: jobs per process */
@@ -666,6 +667,7 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
     if(!out)return kIOReturnBadArgument;*out={};
     if(!attached_)return kIOReturnNotReady;
     if(!restart)return kIOReturnUnsupported;
+    native_adreno_resets_begun=native_adreno_resets_begun+1;
     const uint32_t last=ring_->lastSubmitted();
     uint32_t fence=0;
     if(ring_->fenceValue(&fence) || fence>last)return poison();
