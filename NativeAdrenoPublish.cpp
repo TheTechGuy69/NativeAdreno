@@ -579,6 +579,7 @@ public:
     void setHandoffOnly() {handoffOnly_=true;}
     bool mount(bool kernel);
     friend IOReturn runCore(AGXDeviceUserClient *,uint32_t,const void *,size_t,void *,size_t);
+    friend struct LongWaitHost;
     friend void nativeAdrenoMailboxPoller(void *,wait_result_t);
     IOReturn clientClose() APPLE_KEXT_OVERRIDE;
     IOReturn teardown(uint32_t timeout_us,uint32_t *step);   /* G7f-1d: with g.lock held; 0 when the connection is gone */
