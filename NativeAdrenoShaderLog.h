@@ -82,4 +82,40 @@ static inline unsigned nsl_read(NativeAdrenoShaderLog *l,NativeAdrenoShaderRow *
     t->hits=__atomic_load_n(&l->hits,__ATOMIC_RELAXED);t->lost=l->lost;t->refused=__atomic_load_n(&l->refused,__ATOMIC_RELAXED);
     return n;
 }
+/* g9a-nm-fix-6: how long the GPU needed for an RGB copy. NativeMetal hands the copy's job over, waits for it and tells part 0x31, all in one thread: so the time
+ * between the end of that thread's last hand-over and its row is the job, with what ran before it and the way back. Kept only while nsl_pictures is on. One
+ * place per thread (by its number, no lock): if another thread took the place meanwhile, or the place is being written, the answer is "not known". */
+enum : uint32_t {NSL_CONVERTED=0x31,NSL_CONVERT_TIME=0x32,NSL_HANDS=16};
+struct NativeAdrenoHandOvers {struct {uint64_t stamp,thread,begin_us,end_us;} at[NSL_HANDS];};
+static inline void nsl_handed_over(NativeAdrenoHandOvers *h,uint64_t thread,uint64_t begin_us,uint64_t end_us)
+{
+    auto &a=h->at[thread%NSL_HANDS];
+    uint64_t was=__atomic_load_n(&a.stamp,__ATOMIC_RELAXED);
+    if(was&1)return;
+    if(!__atomic_compare_exchange_n(&a.stamp,&was,was+1,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))return;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&a.thread,thread,__ATOMIC_RELAXED);__atomic_store_n(&a.begin_us,begin_us,__ATOMIC_RELAXED);__atomic_store_n(&a.end_us,end_us,__ATOMIC_RELAXED);
+    __atomic_store_n(&a.stamp,was+2,__ATOMIC_RELEASE);
+}
+static inline bool nsl_since_hand_over(const NativeAdrenoHandOvers *h,uint64_t thread,uint64_t now_us,uint32_t *hand_us,uint32_t *job_us)
+{
+    const auto &a=h->at[thread%NSL_HANDS];
+    const uint64_t before=__atomic_load_n(&a.stamp,__ATOMIC_ACQUIRE),whose=__atomic_load_n(&a.thread,__ATOMIC_RELAXED),begin=__atomic_load_n(&a.begin_us,__ATOMIC_RELAXED),end=__atomic_load_n(&a.end_us,__ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if(!before || (before&1) || __atomic_load_n(&a.stamp,__ATOMIC_RELAXED)!=before || whose!=thread || end<begin || now_us<end)return false;
+    *hand_us=end-begin>0xffffffffu?0xffffffffu:uint32_t(end-begin);*job_us=now_us-end>0xffffffffu?0xffffffffu:uint32_t(now_us-end);
+    return true;
+}
+/* Right after a row that says an RGB copy was made: one more, with the same number. */
+static inline void nsl_copy_time(NativeAdrenoShaderLog *l,const NativeAdrenoHandOvers *h,const char *name,const void *input,uint64_t size,uint64_t thread,uint64_t now_us)
+{
+    NativeAdrenoAbiShaderNote q;
+    if(size!=sizeof q || !input)return;
+    memcpy(&q,input,sizeof q);
+    if(q.kind!=NSL_TOLD || (q.status&0xffu)!=NSL_CONVERTED || (q.hash&0xffu))return;
+    uint32_t hand=0,job=0;
+    const bool known=nsl_since_hand_over(h,thread,now_us,&hand,&job);
+    const NativeAdrenoAbiShaderNote t={NSL_TOLD,hand,job,known?1u:0u,(q.status&0xffff00u)|NSL_CONVERT_TIME,0};
+    nsl_note(l,name,&t,sizeof t);
+}
 #endif

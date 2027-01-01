@@ -50,6 +50,21 @@ int main(int argc,char **argv)
             nsl_read(s.get(),r,0,&t);need(nsl_read(s.get(),r,NSL_ROWS,&t)==2 && r[0].hash==77 && r[0].us==2 && r[0].bytes==3 && r[0].status==0x57123456u && nsl_picture(r[0]) && !nsl_picture(r[1]) && !strcmp(r[0].name,"backboardd"),"video: row");
             need(t.misses==1 && t.hits==9 && !t.refused,"video: in no total");
         }
+        {   // g9a-nm-fix-6: the time of an RGB copy
+            auto s=std::make_unique<L>();auto h=std::make_unique<NativeAdrenoHandOvers>();uint32_t a=9,b=9;nsl_pictures(s.get(),33);
+            need(!nsl_since_hand_over(h.get(),0,5,&a,&b) && !nsl_since_hand_over(h.get(),7,5,&a,&b),"copy time: no hand-over yet");
+            nsl_handed_over(h.get(),7,1000,1300);nsl_handed_over(h.get(),8,1,2);
+            need(nsl_since_hand_over(h.get(),7,9300,&a,&b) && a==300 && b==8000,"copy time: this thread's own");need(!nsl_since_hand_over(h.get(),7,1299,&a,&b),"copy time: never negative");
+            nsl_handed_over(h.get(),7,2000,2010);need(nsl_since_hand_over(h.get(),7,2110,&a,&b) && a==10 && b==100,"copy time: the last one");
+            need(nsl_since_hand_over(h.get(),7,uint64_t(1)<<40,&a,&b) && b==0xffffffffu,"copy time: longest");
+            nsl_handed_over(h.get(),7+NSL_HANDS,3000,3001);need(!nsl_since_hand_over(h.get(),7,4000,&a,&b),"copy time: another thread in the place");
+            h->at[8].stamp|=1;need(!nsl_since_hand_over(h.get(),8,4000,&a,&b),"copy time: a place being written");nsl_handed_over(h.get(),8,5,6);need(h->at[8].begin_us==1,"copy time: left alone");
+            nsl_handed_over(h.get(),7,1000,1300);
+            const auto tell=[&](uint32_t kind,uint32_t hash,uint32_t status,uint64_t size,uint64_t thread) {const NativeAdrenoAbiShaderNote n={kind,hash,2,3,status,0};nsl_copy_time(s.get(),h.get(),"backboardd",&n,size,thread,9300);};
+            tell(NSL_TOLD,1,0x531,24,7);tell(NSL_TOLD,0x10000,0x530,24,7);tell(NSL_MISS,0x10000,0x531,24,7);tell(NSL_TOLD,0x10000,0x531,20,7);nsl_copy_time(s.get(),h.get(),"x",nullptr,24,7,9300);need(!s->head,"copy time: only after a copy that was made");
+            tell(NSL_TOLD,0x10000,0x531,24,7);tell(NSL_TOLD,0x10000,0x631,24,9);
+            nsl_read(s.get(),r,0,&t);need(nsl_read(s.get(),r,NSL_ROWS,&t)==2 && r[0].hash==300 && r[0].us==8000 && r[0].bytes==1 && r[0].status==0x57000532u && r[1].bytes==0 && r[1].status==0x57000632u,"copy time: the row");
+        }
         {   // a writer that got stuck in its place: nobody waits, the next one there gives up, both count as lost
             auto s=std::make_unique<L>();nsl_setup(s.get());
             s->row[0].stamp=1;s->head=1;

@@ -182,6 +182,8 @@ extern "C" int native_adreno_plugin_tick(uint64_t faults,uint64_t hangs,NativeAd
 
 /* g9a: the shaders NativeMetal compiled itself (NativeAdrenoShaderLog.h). The board switches it on; until then the call is refused. */
 static NativeAdrenoShaderLog gShaderLog;
+static NativeAdrenoHandOvers gHandOvers;   /* g9a-nm-fix-6: only while the rows about videos are on */
+static uint64_t handOverUs(void) {uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000u;}
 extern "C" void native_adreno_shader_log_setup(void) {nsl_setup(&gShaderLog);}
 extern "C" void native_adreno_picture_setup(uint32_t switches) {nsl_pictures(&gShaderLog,switches);}   /* g9a-nm-fix-2 */
 extern "C" unsigned native_adreno_shader_log_read(NativeAdrenoShaderRow *out,unsigned most,NativeAdrenoShaderTotals *totals)
@@ -1190,11 +1192,15 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
         }
         if(header[1]==NativeAdrenoMethodShaderNote) {   /* before everything that takes a lock, noteStatus too: it comes from the drawing path */
             const uint32_t kept=arguments->structureOutputSize?uint32_t(NSL_ARGUMENT):nsl_note(&gShaderLog,name_,header+2,arguments->structureInputSize-8);
+            if(kept==NSL_OK)nsl_copy_time(&gShaderLog,&gHandOvers,name_,header+2,arguments->structureInputSize-8,thread_tid(current_thread()),handOverUs());
             return kept==NSL_OK?kIOReturnSuccess:kept==NSL_OFF?kIOReturnUnsupported:kIOReturnBadArgument;
         }
         native_adreno_metal_diag.tunnel_calls=native_adreno_metal_diag.tunnel_calls+1;
+        const bool timed=header[1]==NativeAdrenoMethodSubmit && __atomic_load_n(&gShaderLog.pictures,__ATOMIC_RELAXED);
+        const uint64_t began=timed?handOverUs():0;
         const IOReturn tunneled=run(header[1],reinterpret_cast<const uint8_t *>(arguments->structureInput)+8,
             arguments->structureInputSize-8,arguments->structureOutput,arguments->structureOutputSize);
+        if(timed && tunneled==kIOReturnSuccess)nsl_handed_over(&gHandOvers,thread_tid(current_thread()),began,handOverUs());
         native_adreno_metal_diag.ext_status=uint32_t(tunneled);
         noteStatus(header[1],tunneled);
         return tunneled;
@@ -1206,8 +1212,11 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
         native_adreno_metal_diag.ext_status=uint32_t(kIOReturnUnsupported);
         return kIOReturnUnsupported;
     }
+    const bool timed=selector==NativeAdrenoMethodSubmit && __atomic_load_n(&gShaderLog.pictures,__ATOMIC_RELAXED);
+    const uint64_t began=timed?handOverUs():0;
     const IOReturn result=IOUserClient::externalMethod(selector,arguments,const_cast<IOExternalMethodDispatch *>(&table[selector-1]),
         target?target:this,reference);
+    if(timed && result==kIOReturnSuccess)nsl_handed_over(&gHandOvers,thread_tid(current_thread()),began,handOverUs());
     native_adreno_metal_diag.ext_status=uint32_t(result);
     noteStatus(selector,result);
     return result;
